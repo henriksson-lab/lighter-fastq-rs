@@ -19,14 +19,6 @@ filters. The package provides the `lighter` executable and library.
   * Behavior is not guaranteed to be the same as the original version. Be sure to specify the git commit hash of the Rust translation
   * If you like our translations, feel free to also cite [our preprint](https://doi.org/10.48550/arXiv.2608.13029)
 
-## About this translation
-
-This experimental, LLM-assisted port keeps the upstream sampling, filter
-construction, and correction passes. The in-memory API lets Rust callers
-correct reads they have already loaded. Please report discrepancies with
-the upstream version, options, and a small set of reads.
-[Henriksson Lab’s Rust translation notes](https://github.com/henriksson-lab/rustification)
-
 ## Build and run
 
 ```sh
@@ -35,6 +27,8 @@ target/release/lighter -r R1.fq.gz -r R2.fq.gz -K 32 5000000 -t 4 -maxcor 1 -od 
 ```
 
 For file-based workflows in Rust, call `lighter::run(&Options)`.
+
+Bases must be upper case: lower case counts as unknown, like `N`. Load trusted k-mers with the genome size and k-mer length they were saved with.
 
 ## In-memory reads
 
@@ -56,27 +50,6 @@ fn correct(mate1: Vec<Read>, mate2: Vec<Read>, genome_size: u64)
 ```
 
 Construct records with `Read::new(id, sequence, quality)`. Training borrows the input bytes. Correction updates sequences, qualities, and per-read metadata in place. Input order is preserved within each group. Low coverage, or reads not much longer than a k-mer, can leave every read unfixable; `Corrector::nothing_trusted` reports this. Enabling `discard` removes unfixable reads independently from each group and can break pairing.
-
-## Source mapping
-
-| Upstream | Rust |
-| --- | --- |
-| `main.cpp` | `src/main.rs` |
-| `ErrorCorrection.cpp` | `src/error_correction.rs` |
-| `ErrorCorrection.h` | `src/error_correction_h.rs` |
-| `GetKmers.cpp` | `src/get_kmers.rs` |
-| `GetKmers.h` | `src/get_kmers_h.rs` |
-| `File.h` | `src/file.rs` |
-| `Reads.h` | `src/reads.rs` |
-| `KmerCode.h` | `src/kmer_code.rs` |
-| `Store.h` | `src/store.rs` |
-| `bloom_filter.hpp` | `src/bloom_filter.rs` |
-| `old_bloom_filter.hpp` | `src/old_bloom_filter.rs` |
-| `utils.h` | `src/utils.rs` |
-
-Rust functions use snake case. Overloads for byte keys share a slice API, and Rust constructors, `Clone`, operators, and ownership represent the corresponding C++ special members. `src/lib.rs` and `src/bin/lighter.rs` are Cargo entry points. The active workflow retains separate sampling, trusted k-mer collection, and correction passes. It uses the original blocked Bloom filters, sampling patterns, batched work, double-buffered insertion, and ordered output pipeline. Anchor recovery reuses packed k-mer windows while testing the same substitutions and candidate windows as upstream. The vendored legacy Bloom filter is translated but, as in upstream, unused.
-
-The PRNG reproduces Linux glibc's `rand` sequence using run-local state. The blocked filter uses aligned atomic words for overlapping concurrent writes. After each write pass the same memory becomes a byte-aligned lookup table. The legacy filter uses its original 32-bit salt and hash arithmetic. Trusted-filter snapshots use the Linux little-endian layout and must be loaded with the same genome size and k-mer length. Rust adds the k-mer length to the end of the file and refuses another one; files from C++ do not record it. Bases must be upper case: lower case counts as unknown, like `N`. File rewinds reuse the original open input. Gzip uses flate2 with zlib-rs, so compressed bytes can differ while the FASTA or FASTQ records match. Malformed records are errors.
 
 ## Verification
 
