@@ -1,6 +1,6 @@
 //! Port of bloom_filter.hpp, based on Arash Partow's Open Bloom Filter.
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::utils::CRand;
 
@@ -82,6 +82,11 @@ impl BloomParameters {
                 hash_count = hashes;
             }
         }
+        if min_bits + 8.0 >= usize::MAX as f64 {
+            // Capping the size would silently fill the filter on 32-bit targets.
+            self.optimal_parameters = OptimalParameters::default();
+            return false;
+        }
         let bits = (min_bits as usize).saturating_add(7) & !7;
         self.optimal_parameters = OptimalParameters {
             number_of_hashes: hash_count
@@ -92,18 +97,72 @@ impl BloomParameters {
     }
 }
 
+/// The bit table. Inserts need shared atomic words. Once a pass is over, the
+/// same allocation is turned into plain words (stored in little-endian byte
+/// order) that lookups can read at any byte offset, as upstream does.
+enum Table {
+    Shared(Vec<AtomicU64>),
+    Frozen(Vec<u64>),
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::Shared(Vec::new())
+    }
+}
+
+impl Table {
+    fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        let (shared, frozen): (&[AtomicU64], &[u64]) = match self {
+            Self::Shared(words) => (words, &[]),
+            Self::Frozen(words) => (&[], words),
+        };
+        shared
+            .iter()
+            .map(|word| word.load(Relaxed))
+            .chain(frozen.iter().map(|&word| u64::from_le(word)))
+    }
+
+    /// Both conversions collect in place on targets where the two word types have
+    /// the same alignment, which is every 64-bit one. The table is not held twice.
+    fn freeze(&mut self) {
+        if let Self::Shared(words) = self {
+            *self = Self::Frozen(
+                std::mem::take(words)
+                    .into_iter()
+                    .map(|word| word.into_inner().to_le())
+                    .collect(),
+            );
+        }
+    }
+
+    fn thaw(&mut self) -> &mut Vec<AtomicU64> {
+        if let Self::Frozen(words) = self {
+            *self = Self::Shared(
+                std::mem::take(words)
+                    .into_iter()
+                    .map(|word| AtomicU64::new(u64::from_le(word)))
+                    .collect(),
+            );
+        }
+        match self {
+            Self::Shared(words) => words,
+            Self::Frozen(_) => unreachable!("the table was just thawed"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct BloomFilter {
     salt: Vec<u64>,
     block_salts: [u64; 2],
-    table: Vec<AtomicU64>,
-    lookup_table: Option<Vec<u8>>,
+    table: Table,
     table_size: usize,
     start_count: u64,
     start_reciprocal: u64,
     raw_table_size: usize,
     projected_element_count: u64,
-    inserted_element_count: AtomicU32,
+    inserted_element_count: AtomicU64,
     random_seed: u64,
     desired_false_positive_probability: f64,
     patterns: Vec<[u64; BLOCK_SIZE / 64]>,
@@ -118,7 +177,9 @@ impl BloomFilter {
             || table_size < BLOCK_SIZE
             || !table_size.is_multiple_of(8)
         {
-            return Err(io::Error::other("invalid blocked Bloom filter dimensions"));
+            return Err(io::Error::other(
+                "the genome size is too large for a Bloom filter on this platform",
+            ));
         }
         let random_seed = parameters
             .random_seed
@@ -145,14 +206,13 @@ impl BloomFilter {
         Ok(Self {
             salt,
             block_salts,
-            table,
-            lookup_table: None,
+            table: Table::Shared(table),
             table_size,
             start_count,
             start_reciprocal: u64::MAX / start_count,
             raw_table_size,
             projected_element_count: parameters.projected_element_count,
-            inserted_element_count: AtomicU32::new(0),
+            inserted_element_count: AtomicU64::new(0),
             random_seed,
             desired_false_positive_probability: parameters.false_positive_probability,
             patterns,
@@ -165,18 +225,21 @@ impl BloomFilter {
     }
 
     pub fn clear(&mut self) {
-        self.lookup_table = None;
-        for word in &mut self.table {
+        for word in self.table.thaw() {
             *word.get_mut() = 0;
         }
         *self.inserted_element_count.get_mut() = 0;
     }
 
+    pub fn has_no_bits_set(&self) -> bool {
+        self.table.words().all(|word| word == 0)
+    }
+
     pub fn occupancy(&self) -> f64 {
         let used: u64 = self
             .table
-            .iter()
-            .map(|word| u64::from(word.load(Relaxed).count_ones()))
+            .words()
+            .map(|word| u64::from(word.count_ones()))
             .sum();
         used as f64 / self.table_size as f64
     }
@@ -217,7 +280,9 @@ impl BloomFilter {
 
     #[inline]
     fn insert_hashes(&self, position: u64, pattern: u64) {
-        debug_assert!(self.lookup_table.is_none());
+        let Table::Shared(table) = &self.table else {
+            unreachable!("inserted into a frozen filter");
+        };
         let start = self.block_start(position);
         let pattern = &self.patterns[pattern as usize & (NUM_OF_PATTERN - 1)];
         let offset = start % 8 * 8;
@@ -227,17 +292,16 @@ impl BloomFilter {
         let mut carry = 0;
         for (j, &word) in pattern.iter().enumerate() {
             let bits = (word << offset) | carry;
-            self.or_word(index + j, bits);
+            self.or_word(&table[index + j], bits);
             if offset != 0 {
                 carry = word >> (64 - offset);
             }
         }
         if offset != 0 {
-            self.or_word(index + pattern.len(), carry);
+            self.or_word(&table[index + pattern.len()], carry);
         }
-        if self.parallel_insert {
-            self.inserted_element_count.fetch_add(1, Relaxed);
-        } else {
+        // Counting would make parallel workers contend for one cache line.
+        if !self.parallel_insert {
             self.inserted_element_count.store(
                 self.inserted_element_count.load(Relaxed).wrapping_add(1),
                 Relaxed,
@@ -252,8 +316,7 @@ impl BloomFilter {
     }
 
     #[inline]
-    fn or_word(&self, index: usize, bits: u64) {
-        let word = &self.table[index];
+    fn or_word(&self, word: &AtomicU64, bits: u64) {
         if self.parallel_insert {
             word.fetch_or(bits, Relaxed);
         } else {
@@ -290,30 +353,33 @@ impl BloomFilter {
     fn contains_hashes(&self, position: u64, pattern: u64) -> bool {
         let start = self.block_start(position);
         let pattern = &self.patterns[pattern as usize & (NUM_OF_PATTERN - 1)];
-        if let Some(table) = &self.lookup_table {
-            // Read-only filters can use the byte-aligned loads of the
-            // original lookup without racing an overlapping insertion.
-            let block = &table[start..start + BLOCK_SIZE / 8];
-            return block
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .zip(pattern)
-                .all(|(&bytes, &mask)| u64::from_le_bytes(bytes) & mask == mask);
-        }
+        let table = match &self.table {
+            Table::Shared(table) => table,
+            Table::Frozen(table) => {
+                // Read-only filters can use the byte-aligned loads of the
+                // original lookup without racing an overlapping insertion.
+                let block = &bytemuck::cast_slice::<u64, u8>(table)[start..start + BLOCK_SIZE / 8];
+                return block
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(pattern)
+                    .all(|(&bytes, &mask)| u64::from_le_bytes(bytes) & mask == mask);
+            }
+        };
         let offset = start % 8 * 8;
         let index = start / 8;
         let mut carry = 0;
         for (j, &word) in pattern.iter().enumerate() {
             let bits = (word << offset) | carry;
-            if self.table[index + j].load(Relaxed) & bits != bits {
+            if table[index + j].load(Relaxed) & bits != bits {
                 return false;
             }
             if offset != 0 {
                 carry = word >> (64 - offset);
             }
         }
-        offset == 0 || self.table[index + pattern.len()].load(Relaxed) & carry == carry
+        offset == 0 || table[index + pattern.len()].load(Relaxed) & carry == carry
     }
 
     pub fn contains_all<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) -> Option<&'a [u8]> {
@@ -328,12 +394,13 @@ impl BloomFilter {
         self.table_size
     }
 
-    pub fn element_count(&self) -> u32 {
+    /// Insertions made while single-threaded. Lighter itself does not use this.
+    pub fn element_count(&self) -> u64 {
         self.inserted_element_count.load(Relaxed)
     }
 
     pub fn effective_fpp(&self) -> f64 {
-        (1.0 - (-(self.hash_count() as f64) * f64::from(self.element_count()) / self.size() as f64)
+        (1.0 - (-(self.hash_count() as f64) * self.element_count() as f64 / self.size() as f64)
             .exp())
         .powf(self.hash_count() as f64)
     }
@@ -345,9 +412,9 @@ impl BloomFilter {
     fn table_with_limit(&self, limit: usize) -> Vec<u8> {
         let limit = limit.min(self.raw_table_size);
         self.table
-            .iter()
+            .words()
             .take(limit.div_ceil(8))
-            .flat_map(|word| word.load(Relaxed).to_le_bytes())
+            .flat_map(u64::to_le_bytes)
             .take(limit)
             .collect()
     }
@@ -357,7 +424,7 @@ impl BloomFilter {
     }
 
     pub(crate) fn freeze(&mut self) {
-        self.lookup_table = Some(self.table());
+        self.table.freeze();
     }
 
     pub fn compute_indices(&self, hash: u64) -> (usize, usize) {
@@ -381,16 +448,15 @@ impl BloomFilter {
             }
         }
         let mut remaining = self.raw_table_size;
-        for word in &self.table {
+        for word in self.table.words() {
             let count = remaining.min(8);
-            file.write_all(&word.load(Relaxed).to_le_bytes()[..count])?;
+            file.write_all(&word.to_le_bytes()[..count])?;
             remaining -= count;
         }
         Ok(())
     }
 
     pub fn input(&mut self, mut file: impl Read) -> io::Result<()> {
-        self.lookup_table = None;
         for pattern in &mut self.patterns {
             for word in pattern {
                 let mut bytes = [0; 8];
@@ -399,7 +465,7 @@ impl BloomFilter {
             }
         }
         let mut remaining = self.raw_table_size;
-        for word in &mut self.table {
+        for word in self.table.thaw() {
             let mut bytes = [0; 8];
             let count = remaining.min(8);
             file.read_exact(&mut bytes[..count])?;
@@ -408,6 +474,18 @@ impl BloomFilter {
         }
         Ok(())
     }
+
+    /// The last `N` bytes of the table.
+    pub fn table_end<const N: usize>(&self) -> [u8; N] {
+        let start = self.raw_table_size - N;
+        let mut bytes = self
+            .table
+            .words()
+            .skip(start / 8)
+            .flat_map(u64::to_le_bytes)
+            .skip(start % 8);
+        std::array::from_fn(|_| bytes.next().unwrap_or(0))
+    }
 }
 
 impl Clone for BloomFilter {
@@ -415,18 +493,13 @@ impl Clone for BloomFilter {
         Self {
             salt: self.salt.clone(),
             block_salts: self.block_salts,
-            lookup_table: self.lookup_table.clone(),
-            table: self
-                .table
-                .iter()
-                .map(|word| AtomicU64::new(word.load(Relaxed)))
-                .collect(),
+            table: Table::Shared(self.table.words().map(AtomicU64::new).collect()),
             table_size: self.table_size,
             start_count: self.start_count,
             start_reciprocal: self.start_reciprocal,
             raw_table_size: self.raw_table_size,
             projected_element_count: self.projected_element_count,
-            inserted_element_count: AtomicU32::new(self.element_count()),
+            inserted_element_count: AtomicU64::new(self.element_count()),
             random_seed: self.random_seed,
             desired_false_positive_probability: self.desired_false_positive_probability,
             patterns: self.patterns.clone(),
@@ -445,11 +518,7 @@ impl PartialEq for BloomFilter {
                 && self.random_seed == other.random_seed
                 && self.desired_false_positive_probability
                     == other.desired_false_positive_probability
-                && self
-                    .table
-                    .iter()
-                    .zip(&other.table)
-                    .all(|(a, b)| a.load(Relaxed) == b.load(Relaxed)))
+                && self.table.words().eq(other.table.words()))
     }
 }
 
@@ -458,9 +527,8 @@ macro_rules! bit_operation {
         impl std::ops::$assign_trait<&BloomFilter> for BloomFilter {
             fn $assign_method(&mut self, rhs: &BloomFilter) {
                 if self.hash_count() == rhs.hash_count() && self.table_size == rhs.table_size && self.random_seed == rhs.random_seed {
-                    self.lookup_table = None;
-                    for (left, right) in self.table.iter_mut().zip(&rhs.table) {
-                        *left.get_mut() $operation right.load(Relaxed);
+                    for (left, right) in self.table.thaw().iter_mut().zip(rhs.table.words()) {
+                        *left.get_mut() $operation right;
                     }
                 }
             }
@@ -510,14 +578,13 @@ impl CompressibleBloomFilter {
         }
         self.filter.desired_false_positive_probability = self.filter.effective_fpp();
         let mut table = self.filter.table();
-        self.filter.lookup_table = None;
         let bytes = size / 8;
         let (prefix, tail) = table.split_at_mut(bytes);
         for (i, &mut byte) in tail.iter_mut().enumerate() {
             prefix[i % bytes] |= byte;
         }
         table.truncate(bytes);
-        self.filter.table = table
+        let words = table
             .chunks(8)
             .map(|chunk| {
                 let mut word = [0; 8];
@@ -525,6 +592,7 @@ impl CompressibleBloomFilter {
                 AtomicU64::new(u64::from_le_bytes(word))
             })
             .collect();
+        self.filter.table = Table::Shared(words);
         self.filter.table_size = size;
         self.filter.start_count = (size - BLOCK_SIZE + 1) as u64;
         self.filter.start_reciprocal = u64::MAX / self.filter.start_count;

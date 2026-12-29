@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Compare the Rust CLI with a locally built Lighter v1.1.3 reference."""
+"""Compare the Rust CLI with a local build of Lighter that has upstream-fixes.patch.
+
+VERIFICATION.md shows how to build the reference.
+"""
 
 import argparse
 import gzip
@@ -41,6 +44,24 @@ def fixture(workdir):
         for name, sequence, _quality in reads(1):
             output.write(f">{name}\n{sequence}\n")
     return str(genome_size), mates, fasta
+
+
+def short_fixture(path):
+    """Reads of less than two k-mers, where the anchor repair decides alone."""
+    rng = random.Random(29)
+    genome = "".join(rng.choices("ACGT", k=6000))
+    with path.open("w", encoding="ascii") as output:
+        for index in range(8000):
+            length = rng.randint(28, 50)
+            start = rng.randrange(len(genome) - length)
+            sequence = list(genome[start : start + length])
+            quality = ["I"] * length
+            for position in range(length):
+                if rng.random() < 0.01:
+                    sequence[position] = rng.choice("ACGTN")
+                    quality[position] = rng.choice("I#5")
+            output.write(f"@short:{index}\n{''.join(sequence)}\n+\n{''.join(quality)}\n")
+    return path
 
 
 def run(binary, output, reads, options):
@@ -85,6 +106,12 @@ def check(workdir, upstream, rust):
     genome_size, mates, fasta = fixture(workdir)
     dotfile = workdir / ".fq.gz"
     shutil.copyfile(mates[0], dotfile)
+    genome_size = int(genome_size)
+    short = short_fixture(workdir / "short.fq")
+    fastq_flat = workdir / "flat.fq"
+    with gzip.open(mates[0], "rt") as source, fastq_flat.open("w") as output:
+        for number, line in enumerate(source):
+            output.write("?" * (len(line) - 1) + "\n" if number % 4 == 3 else line)
     shovill_options = ["-K", 32, genome_size, "-maxcor", 1]
     cases = [
         (f"threads-{threads}", mates, [*shovill_options, "-t", threads])
@@ -98,6 +125,10 @@ def check(workdir, upstream, rust):
         ),
         ("fasta", [fasta], ["-k", 25, genome_size, ".1", "-t", 4]),
         ("dotfile", [dotfile], ["-k", 21, genome_size, ".1"]),
+        ("mixed", [mates[0], fasta], ["-k", 21, genome_size, ".1"]),
+        ("short", [short], ["-k", 31, 6000, ".15"]),
+        ("short-noqual", [short], ["-k", 31, 6000, ".15", "-noQual", "-t", 4]),
+        ("high-error", [fastq_flat], ["-k", 21, genome_size // 2, ".05"]),
     ]
 
     for name, reads, options in cases:
@@ -105,7 +136,9 @@ def check(workdir, upstream, rust):
         expected_summary = run(upstream, reference, reads, options)
         actual_summary = run(rust, actual, reads, options)
         assert expected_summary == actual_summary, (expected_summary, actual_summary)
-        assert "Corrected 0 bases" not in actual_summary, name
+        # The raised quality threshold makes every base bad here (U2).
+        nothing_corrected = name == "high-error"
+        assert ("Corrected 0 bases" in actual_summary) == nothing_corrected, name
         compare_reads(reference, actual)
         print(f"{name}: matching reads and correction summary", flush=True)
 
@@ -115,7 +148,9 @@ def check(workdir, upstream, rust):
         rust_filter = workdir / f"rust-{threads}.bloom"
         run(upstream, workdir / f"save-cpp-{threads}", mates, [*options, "-saveTrustedKmers", cpp_filter])
         run(rust, workdir / f"save-rust-{threads}", mates, [*options, "-saveTrustedKmers", rust_filter])
-        assert cpp_filter.read_bytes() == rust_filter.read_bytes(), threads
+        kmer_length = options[options.index("-k") + 1] if "-k" in options else options[options.index("-K") + 1]
+        trailer = b"lighter k" + bytes([int(kmer_length)])
+        assert cpp_filter.read_bytes() + trailer == rust_filter.read_bytes(), threads
 
         inputs = [(upstream, rust_filter), (rust, cpp_filter)]
         for index, (binary, other_filter) in enumerate(inputs):

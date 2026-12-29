@@ -32,15 +32,7 @@ impl File {
         let gzip = path.as_os_str().as_encoded_bytes().ends_with(b"gz");
         let open = || -> io::Result<Stream> {
             if write {
-                let output = BufWriter::with_capacity(64 * 1024, FsFile::create(path)?);
-                if gzip {
-                    Ok(Stream::GzipWriter(Box::new(GzEncoder::new(
-                        output,
-                        Compression::new(self.compress_level),
-                    ))))
-                } else {
-                    Ok(Stream::PlainWriter(output))
-                }
+                Ok(self.writer(FsFile::create(path)?, gzip))
             } else {
                 let mut input = BufReader::with_capacity(64 * 1024, FsFile::open(path)?);
                 // gzopen also supports transparent reading of uncompressed files.
@@ -57,6 +49,40 @@ impl File {
                 format!("Could not access file {}: {error}", path.display()),
             )
         })?);
+        Ok(())
+    }
+
+    fn writer(&self, file: FsFile, gzip: bool) -> Stream {
+        let output = BufWriter::with_capacity(64 * 1024, file);
+        if gzip {
+            Stream::GzipWriter(Box::new(GzEncoder::new(
+                output,
+                // Level 1 of zlib-rs is far weaker than that of zlib. Its level 2
+                // gives the size of zlib's 1.
+                Compression::new(if self.compress_level == 1 {
+                    2
+                } else {
+                    self.compress_level
+                }),
+            )))
+        } else {
+            Stream::PlainWriter(output)
+        }
+    }
+
+    /// The underlying file if this is open for reading.
+    pub fn input(&self) -> Option<&FsFile> {
+        match &self.stream {
+            Some(Stream::PlainReader(input)) => Some(input.get_ref()),
+            Some(Stream::GzipReader(input)) => Some(input.get_ref().get_ref().get_ref()),
+            _ => None,
+        }
+    }
+
+    /// Write to a file that is already open.
+    pub fn attach(&mut self, file: FsFile, gzip: bool) -> io::Result<()> {
+        self.close()?;
+        self.stream = Some(self.writer(file, gzip));
         Ok(())
     }
 
@@ -153,5 +179,73 @@ impl Write for File {
             Some(Stream::GzipWriter(output)) => output.flush(),
             _ => Err(io::Error::other("file is not open for writing")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    impl TempDir {
+        fn new() -> io::Result<Self> {
+            let path = std::env::temp_dir().join(format!(
+                "lighter-file-{}-{}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewinding_reuses_the_open_fastx_stream() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        for extension in ["fa", "fa.gz"] {
+            let path = temp.0.join(format!("reads.{extension}"));
+            let mut file = File::default();
+            file.open(&path, true)?;
+            file.puts(b">read\nACGT\n")?;
+            file.close()?;
+            file.open(&path, false)?;
+            let mut line = Vec::new();
+            assert!(file.gets(&mut line)?);
+            assert_eq!(line, b">read\n");
+            fs::rename(&path, temp.0.join(format!("moved.{extension}")))?;
+            file.rewind()?;
+            assert!(file.gets(&mut line)?);
+            assert_eq!(line, b">read\n");
+            assert!(file.gets(&mut line)?);
+            assert_eq!(line, b"ACGT\n");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewinding_plain_output_seeks_to_start() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let path = temp.0.join("reads.fa");
+        let mut file = File::default();
+        file.open(&path, true)?;
+        file.puts(b">read\nACGT\n")?;
+        file.rewind()?;
+        file.puts(b">test\n")?;
+        file.close()?;
+        assert_eq!(fs::read(path)?, b">test\nACGT\n");
+        Ok(())
     }
 }

@@ -205,10 +205,23 @@ fn error_correction(
             trusted[start..i + kmer_length - 1].fill(true);
         }
     }
+    if let Some(start) = start {
+        // Upstream forgets a run that reaches the end of the read.
+        trusted[start..read_length].fill(true);
+    }
 
     let mut create_anchor_pos = None;
     if !has_anchor {
-        create_anchor_pos = create_anchor(read, qual, &mut fix, &mut stored_kmer, kmer_code, kmers);
+        // Quality breaks ties between anchors. Upstream uses it even with -noQual.
+        let tie_break: &[u8] = if options.ignore_quality { &[] } else { qual };
+        create_anchor_pos = create_anchor(
+            read,
+            tie_break,
+            &mut fix,
+            &mut stored_kmer,
+            kmer_code,
+            kmers,
+        );
         if create_anchor_pos.is_none() {
             result.info = 3;
             result.count = -1;
@@ -216,7 +229,9 @@ fn error_correction(
         }
         alternative_count += 1;
     }
-    if stored_kmer[..kmer_count].iter().all(|&stored| stored) {
+    // Upstream also returns here when the anchor substitution made every k-mer
+    // trusted, and so reports the read as error-free without correcting it.
+    if create_anchor_pos.is_none() && stored_kmer[..kmer_count].iter().all(|&stored| stored) {
         return result;
     }
 
@@ -629,20 +644,20 @@ fn error_correction(
 
     // Limit correction density in a 20-base window. Low-quality bases count
     // half and ambiguous N calls do not count toward the limit.
-    let adjust_max_cor = i32::from(
+    let adjust_max_cor = f64::from(u8::from(
         alternative_count == 0
             && !trusted[..read_length]
                 .iter()
                 .zip(&fix)
                 .any(|(&trusted, &fix)| trusted && fix != -1),
-    );
+    ));
     let mut correct_count = 0.0;
     let mut over_corrected = false;
     const OVER_CORRECT_WINDOW: usize = 20;
     for i in 0..read_length {
         if i >= OVER_CORRECT_WINDOW {
             let past = i - OVER_CORRECT_WINDOW;
-            if fix[past] >= 0 && read[past] != b'N' {
+            if fix[past] >= 0 && nuc_to_num(read[past]) >= 0 {
                 correct_count -= if !qual.is_empty() && qual[past] <= options.bad_quality {
                     0.5
                 } else {
@@ -650,18 +665,18 @@ fn error_correction(
                 };
             }
         }
-        if fix[i] >= 0 && read[i] != b'N' {
+        if fix[i] >= 0 && nuc_to_num(read[i]) >= 0 {
             correct_count += if !qual.is_empty() && qual[i] <= options.bad_quality {
                 0.5
             } else {
                 1.0
             };
         }
-        let mut maximum = options.max_correction;
+        let mut maximum = f64::from(options.max_correction);
         if i >= OVER_CORRECT_WINDOW && i + OVER_CORRECT_WINDOW - 1 < read_length {
             maximum += adjust_max_cor;
         }
-        if correct_count > f64::from(maximum) && fix[i] >= 0 {
+        if correct_count > maximum && fix[i] >= 0 {
             fix[i] = 4;
             over_corrected = true;
         }
@@ -741,7 +756,9 @@ pub fn error_correction_wrapper(
         result.bad_prefix = 0;
         result.bad_suffix = 0;
     } else {
-        if result.bad_prefix > len / 2 || result.bad_prefix > kmer_code.get_kmer_length() * 2 {
+        let kmer_length = kmer_code.get_kmer_length();
+        let retry = |bad: usize| bad > len / 2 || bad > kmer_length * 2;
+        if retry(result.bad_prefix) {
             let prefix = result.bad_prefix;
             let qual_end = prefix.min(read.qual.len());
             let partial = error_correction(
@@ -758,7 +775,7 @@ pub fn error_correction_wrapper(
             }
             result.info = result.info.max(partial.info);
         }
-        if result.bad_suffix > len / 2 || result.bad_suffix > kmer_code.get_kmer_length() * 2 {
+        if retry(result.bad_suffix) {
             let start = len - result.bad_suffix;
             let qual_start = start.min(read.qual.len());
             let partial = error_correction(

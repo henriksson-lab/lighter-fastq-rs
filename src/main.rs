@@ -1,7 +1,7 @@
 //! Port of main.cpp. The executable in src/bin delegates to this driver.
 #[cfg(feature = "cli")]
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 #[cfg(feature = "cli")]
 use std::process::ExitCode;
@@ -16,15 +16,18 @@ use crate::get_kmers::{
     sample_kmers_in_read, sample_kmers_thread, store_kmers_thread, store_trusted_kmers,
 };
 use crate::get_kmers_h::{
-    SampleKmersThreadArg, SamplePattern, StoreKmersThreadArg, SAMPLE_PATTERN_COUNT,
+    SampleKmersThreadArg, SamplePattern, StoreKmersThreadArg, TrainingQueue, SAMPLE_PATTERN_COUNT,
 };
 use crate::kmer_code::KmerCode;
-use crate::reads::{MemoryReads, Outputs, Read, Reads, TrainingReads};
+use crate::reads::{check_record, with_path, MemoryReads, Outputs, Read, Reads, TrainingReads};
 use crate::store::Store;
 use crate::utils::{CRand, MAX_KMER_LENGTH, MAX_READ_LENGTH, READ_BUFFER_PER_THREAD};
 
 #[cfg(feature = "cli")]
 const LIGHTER_VERSION: &str = "Lighter v1.1.3";
+
+/// The largest accepted thread count. Buffers grow with the number of threads.
+pub const MAX_THREADS: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -127,7 +130,7 @@ struct OutputThreadArg<'a> {
 
 #[cfg(feature = "cli")]
 fn print_help() {
-    print!(concat!(
+    let _ = io::stdout().write_all(concat!(
         "Usage: ./lighter [OPTIONS]\n",
         "OPTIONS:\n",
         "Required parameters:\n",
@@ -150,7 +153,7 @@ fn print_help() {
         "\t-zlib compress_level: set the compression level(0-9) of gzip (default: 1)\n",
         "\t-h: print the help message and quit\n",
         "\t-v: print the version information and quit\n"
-    ));
+    ).as_bytes());
 }
 
 #[cfg(feature = "cli")]
@@ -206,6 +209,7 @@ fn get_good_quality(reads: &mut Reads) -> io::Result<u8> {
     Ok(300_u16 as u8)
 }
 
+/// The quality at or below which a base counts as bad.
 fn get_bad_quality<S: TrainingReads>(reads: &mut S) -> io::Result<u8> {
     if !reads.has_quality() {
         return Ok(0);
@@ -215,12 +219,19 @@ fn get_bad_quality<S: TrainingReads>(reads: &mut S) -> io::Result<u8> {
     let mut record = S::Record::default();
     let mut total = 0;
     while total < 1_000_000 && reads.next_record(&mut record)? {
-        let read = record.as_ref();
-        let last = read.qual.last().copied().unwrap_or(0);
-        let first = read.qual.first().copied().unwrap_or(0);
+        // FASTA reads that follow a FASTQ file have no say in the threshold.
+        // Upstream counts the last quality string again for each of them.
+        let (Some(&first), Some(&last)) =
+            (record.as_ref().qual.first(), record.as_ref().qual.last())
+        else {
+            continue;
+        };
         last_histogram[usize::from(last)] += 1;
         first_histogram[usize::from(first)] += 1;
         total += 1;
+    }
+    if total == 0 {
+        return Ok(0);
     }
     let percentile = |histogram: [i32; 300]| {
         let mut count = 0;
@@ -232,7 +243,8 @@ fn get_bad_quality<S: TrainingReads>(reads: &mut S) -> io::Result<u8> {
         }
         300
     };
-    Ok(percentile(last_histogram).min(percentile(first_histogram).saturating_sub(1)) as u8)
+    let bad = percentile(last_histogram).min(percentile(first_histogram).saturating_sub(1)) as u8;
+    Ok(bad)
 }
 
 fn infer_alpha<S: TrainingReads>(reads: &mut S, genome_size: u64) -> io::Result<f64> {
@@ -245,7 +257,8 @@ fn infer_alpha<S: TrainingReads>(reads: &mut S, genome_size: u64) -> io::Result<
 }
 
 fn print_log(message: &str) {
-    eprintln!("[{}] {message}", chrono::Local::now().format("%F %T"));
+    let time = chrono::Local::now().format("%F %T");
+    let _ = writeln!(io::stderr(), "[{time}] {message}");
 }
 
 fn update_summary(read: &Read, discard: bool, allow_trimming: bool, summary: &mut Summary) {
@@ -275,7 +288,8 @@ fn print_summary(summary: &Summary) {
     } else {
         summary.trimmed_bases as f64 / summary.trimmed_reads as f64
     };
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "Processed {} reads:\n\t{} are error-free\n\tCorrected {} bases({avg_corrections:.6} corrections for reads with errors)\n\tTrimmed {} reads with average trimmed bases {avg_trimmed:.6}\n\tDiscard {} reads",
         summary.total_reads, summary.error_free_reads, summary.corrected_bases, summary.trimmed_reads, summary.discarded_reads,
     );
@@ -304,7 +318,7 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match main(&mut args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            let _ = writeln!(io::stderr(), "{error}");
             ExitCode::FAILURE
         }
     }
@@ -315,23 +329,35 @@ fn main(args: &mut impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut options = Options::default();
     let mut explicit_alpha = false;
     let mut infer_alpha = false;
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
     while let Some(argument) = args.next() {
-        let mut next = || {
-            args.next().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("missing value after {}", argument.to_string_lossy()),
-                )
-            })
+        let missing = || {
+            invalid(format!(
+                "missing value after {}",
+                argument.to_string_lossy()
+            ))
+        };
+        let mut next = || args.next().ok_or_else(missing);
+        let path = |value: OsString| match value.to_str() {
+            // The value was forgotten. Such a file can be given as ./-trim.
+            Some(
+                "-r" | "-od" | "-t" | "-maxcor" | "-k" | "-K" | "-trim" | "-discard" | "-noQual"
+                | "-newQual" | "-stable" | "-saveTrustedKmers" | "-loadTrustedKmers" | "-zlib"
+                | "-h" | "-v",
+            ) => Err(missing()),
+            _ => Ok(PathBuf::from(value)),
         };
         match argument.to_str() {
-            Some("-r") => options.read_files.push(next()?.into()),
-            Some("-od") => options.output_directory = next()?.into(),
+            Some("-r") => options.read_files.push(path(next()?)?),
+            Some("-od") => options.output_directory = path(next()?)?,
             Some("-t") => options.threads = parse_number(next()?, "thread count")?,
             Some("-maxcor") => {
                 options.max_correction = Some(parse_number(next()?, "maximum correction count")?)
             }
             Some("-k" | "-K") => {
+                if explicit_alpha || infer_alpha {
+                    return Err(invalid("Use one of -k and -K, and only once.".into()));
+                }
                 options.kmer_length = parse_number(next()?, "k-mer length")?;
                 options.genome_size = string_to_uint64(&next()?)?;
                 if argument == "-k" {
@@ -344,17 +370,26 @@ fn main(args: &mut impl Iterator<Item = OsString>) -> io::Result<()> {
             Some("-trim") => options.allow_trimming = true,
             Some("-discard") => options.discard = true,
             Some("-noQual") => options.ignore_quality = true,
-            Some("-newQual") => options.new_quality = next()?.as_encoded_bytes().first().copied(),
+            Some("-newQual") => {
+                let value = next()?;
+                let &[quality] = value.as_encoded_bytes() else {
+                    return Err(invalid(format!(
+                        "-newQual takes one quality character, such as I, not {}",
+                        value.to_string_lossy()
+                    )));
+                };
+                options.new_quality = Some(quality);
+            }
             Some("-stable") => {}
-            Some("-saveTrustedKmers") => options.save_trusted_kmers = Some(next()?.into()),
-            Some("-loadTrustedKmers") => options.load_trusted_kmers = Some(next()?.into()),
+            Some("-saveTrustedKmers") => options.save_trusted_kmers = Some(path(next()?)?),
+            Some("-loadTrustedKmers") => options.load_trusted_kmers = Some(path(next()?)?),
             Some("-zlib") => options.zlib_level = parse_number(next()?, "compression level")?,
             Some("-h") => {
                 print_help();
                 return Ok(());
             }
             Some("-v") => {
-                println!("{LIGHTER_VERSION}");
+                let _ = writeln!(io::stdout(), "{LIGHTER_VERSION}");
                 return Ok(());
             }
             _ => {
@@ -364,12 +399,6 @@ fn main(args: &mut impl Iterator<Item = OsString>) -> io::Result<()> {
                 ))
             }
         }
-    }
-    if explicit_alpha && infer_alpha {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Can not use both -k and -K.",
-        ));
     }
     if !explicit_alpha && !infer_alpha {
         return Err(io::Error::new(
@@ -405,33 +434,52 @@ pub fn run(options: &Options) -> io::Result<Summary> {
         use std::os::unix::fs::DirBuilderExt;
         directory.mode(0o700);
     }
-    directory.create(&options.output_directory)?;
+    directory
+        .create(&options.output_directory)
+        .map_err(|error| with_path(&options.output_directory, error))?;
     let mut reads = Reads::default();
-    let mut outputs = Outputs::new();
     reads.set_output_directory(options.output_directory.clone());
     reads.set_compress_level(options.zlib_level);
     reads.set_discard(options.discard);
     for path in &options.read_files {
-        reads.add_read_file(path, &mut outputs)?;
+        reads.add_read_file(path)?;
+    }
+    // Open every output before the slow passes so that a bad path fails early, but
+    // leave existing files alone until there is something to write.
+    let (mut outputs, mut snapshot) = (None, None);
+    if let Some(path) = &options.save_trusted_kmers {
+        snapshot = Some((path, reads.open_snapshot(path)?));
+    } else {
+        let reserved: Vec<_> = options
+            .load_trusted_kmers
+            .iter()
+            .map(|path| path.as_path())
+            .collect();
+        outputs = Some(reads.open_outputs(&reserved)?);
     }
 
     print_log("=============Start====================");
     let config = CorrectionConfig::from(options);
-    let (trusted_kmers, correction_options) = train(
+    let (trusted_kmers, correction_options, _) = train(
         &mut reads,
         &config,
         options.load_trusted_kmers.as_deref(),
         print_log,
     )?;
-    if let Some(path) = &options.save_trusted_kmers {
-        trusted_kmers.bloom_output(path)?;
-        outputs.close()?;
+    if let Some((path, snapshot)) = snapshot {
+        trusted_kmers
+            .bloom_output(snapshot.start()?, options.kmer_length)
+            .map_err(|error| with_path(path, error))?;
         print_log(&format!(
             "The trusted kmers are saved in file {}.",
             path.display()
         ));
         return Ok(Summary::default());
     }
+    let Some(outputs) = outputs else {
+        return Ok(Summary::default());
+    };
+    let mut outputs = outputs.start()?;
 
     reads.rewind()?;
     let mut kmer_code = KmerCode::new(options.kmer_length);
@@ -450,9 +498,9 @@ pub fn run(options: &Options) -> io::Result<Summary> {
         }
     } else if options.threads == 2 {
         let capacity = READ_BUFFER_PER_THREAD * options.threads;
-        let mut batch = Vec::with_capacity(capacity);
+        let mut batch = Vec::new();
         loop {
-            let (used, file_index) = reads.get_batch(&mut batch, capacity, true, true)?;
+            let (used, file_index) = reads.get_batch(&mut batch, capacity, true)?;
             if used == 0 {
                 break;
             }
@@ -492,7 +540,8 @@ fn train<S: TrainingReads>(
     options: &CorrectionConfig,
     loading: Option<&std::path::Path>,
     log: impl Fn(&str),
-) -> io::Result<(Store, CorrectionOptions)> {
+) -> io::Result<(Store, CorrectionOptions, bool)> {
+    let nothing_trusted;
     let mut alpha = options.alpha.unwrap_or(-1.0);
     if options.alpha.is_none() && loading.is_none() {
         log("Scanning the input files to infer alpha(sampling rate)");
@@ -503,6 +552,10 @@ fn train<S: TrainingReads>(
             alpha
         ));
         reads.rewind()?;
+    }
+
+    if loading.is_none() && alpha > 1.0 {
+        log("WARNING: alpha is above 1, as for coverage below 7x, which is too low to tell errors from correct bases.");
     }
 
     let bloom_size = (options.genome_size as f64 * 1.5) as u64;
@@ -528,17 +581,24 @@ fn train<S: TrainingReads>(
     let mut max_correction = options.max_correction.unwrap_or(4);
     let mut kmer_code = KmerCode::new(options.kmer_length);
     if let Some(path) = loading {
-        trusted_kmers.bloom_input(path)?;
+        if !trusted_kmers.bloom_input(path, options.kmer_length)? {
+            log("The file does not record its kmer length. It must be the one used now.");
+        }
         log(&format!(
             "Finish loading trusted kmers from file {}.",
             path.display()
         ));
+        nothing_trusted = trusted_kmers.is_empty();
+        if nothing_trusted {
+            log("WARNING: the loaded file has no trusted kmer, so no read can be corrected.");
+        }
     } else {
         rng = CRand::new(17);
         if options.threads == 1 {
             let mut record = S::Record::default();
             while reads.next_record(&mut record)? {
                 let read = record.as_ref();
+                check_record(read)?;
                 sample_kmers_in_read(
                     &read.seq,
                     options.kmer_length,
@@ -559,7 +619,7 @@ fn train<S: TrainingReads>(
                 }
             }
             kmers.set_num_of_threads(options.threads);
-            let reads = Mutex::new(&mut *reads);
+            let reads = TrainingQueue::new(Some(&mut *reads));
             let arg = SampleKmersThreadArg {
                 kmer_length: options.kmer_length,
                 kmers: &kmers,
@@ -568,8 +628,10 @@ fn train<S: TrainingReads>(
             };
             thread::scope(|scope| {
                 let workers: Vec<_> = (0..options.threads / 2)
-                    .map(|_| scope.spawn(|| sample_kmers_thread(&arg)))
-                    .collect();
+                    .map(|_| {
+                        thread::Builder::new().spawn_scoped(scope, || sample_kmers_thread(&arg))
+                    })
+                    .collect::<io::Result<_>>()?;
                 for worker in workers {
                     worker.join().unwrap()?;
                 }
@@ -606,7 +668,7 @@ fn train<S: TrainingReads>(
         if options.max_correction.is_none() && table_afp > 0.1 {
             max_correction += 1;
             if bad_quality != 0 {
-                bad_quality += 1;
+                bad_quality = bad_quality.saturating_add(1);
                 log(&format!("The error rate is high. Lighter adjusts -maxcor to {max_correction} and bad quality threshold to \"{}\".", char::from(bad_quality)));
             } else {
                 log(&format!(
@@ -619,6 +681,7 @@ fn train<S: TrainingReads>(
             let mut record = S::Record::default();
             while reads.next_record(&mut record)? {
                 let read = record.as_ref();
+                check_record(read)?;
                 store_trusted_kmers(
                     &read.seq,
                     &read.qual,
@@ -631,7 +694,7 @@ fn train<S: TrainingReads>(
                 );
             }
         } else {
-            let reads = Mutex::new(&mut *reads);
+            let reads = TrainingQueue::new(Some(&mut *reads));
             let arg = StoreKmersThreadArg {
                 kmer_length: options.kmer_length,
                 threshold: &threshold,
@@ -642,8 +705,10 @@ fn train<S: TrainingReads>(
             };
             thread::scope(|scope| {
                 let workers: Vec<_> = (0..options.threads)
-                    .map(|_| scope.spawn(|| store_kmers_thread(&arg)))
-                    .collect();
+                    .map(|_| {
+                        thread::Builder::new().spawn_scoped(scope, || store_kmers_thread(&arg))
+                    })
+                    .collect::<io::Result<_>>()?;
                 for worker in workers {
                     worker.join().unwrap()?;
                 }
@@ -651,6 +716,10 @@ fn train<S: TrainingReads>(
             })?;
         }
         log("Finish storing trusted kmers");
+        nothing_trusted = trusted_kmers.is_empty();
+        if nothing_trusted {
+            log("WARNING: no kmer is trusted, so no read can be corrected. The coverage or the genome size may be too low, the reads too short, or alpha too high. If the bad quality threshold was adjusted, setting -maxcor prevents that. Only upper-case A, C, G and T count as known bases.");
+        }
     }
 
     drop(kmers);
@@ -662,7 +731,9 @@ fn train<S: TrainingReads>(
             allow_trimming: options.allow_trimming,
             new_quality: options.new_quality,
             bad_quality,
+            ignore_quality: options.ignore_quality,
         },
+        nothing_trusted,
     ))
 }
 
@@ -673,6 +744,10 @@ fn train<S: TrainingReads>(
 /// read fields report the correction count, bad ends, and failure reason.
 /// Headers and Phred ASCII quality bytes should be supplied without newlines.
 /// An initial FASTA/FASTQ marker is optional for in-memory records.
+///
+/// Low coverage, or reads not much longer than a k-mer, can leave no k-mer
+/// trusted, which makes every read unfixable. Use [`Corrector::nothing_trusted`]
+/// to detect that.
 pub fn run_in_memory(groups: &mut [Vec<Read>], config: &CorrectionConfig) -> io::Result<Summary> {
     validate_config(config)?;
     validate_records(groups.iter().flatten())?;
@@ -697,6 +772,7 @@ pub struct Corrector {
     trusted: Store,
     config: CorrectionConfig,
     options: CorrectionOptions,
+    nothing_trusted: bool,
 }
 
 impl Corrector {
@@ -704,12 +780,22 @@ impl Corrector {
     pub fn train(source: &mut impl TrainingReads, config: &CorrectionConfig) -> io::Result<Self> {
         validate_config(config)?;
         source.rewind()?;
-        let (trusted, options) = train(source, config, None, |_| {})?;
+        let (trusted, options, nothing_trusted) = train(source, config, None, |_| {})?;
         Ok(Self {
             trusted,
             config: config.clone(),
             options,
+            nothing_trusted,
         })
+    }
+
+    /// True if training trusted no k-mer, for example because the coverage or
+    /// the genome size was too low, the reads too short, or alpha too high. Every
+    /// read of at least one k-mer is then reported as unfixable. False does not mean that the training
+    /// data was good: with an inferred alpha and coverage below about 4x, k-mers
+    /// with errors are trusted too.
+    pub fn nothing_trusted(&self) -> bool {
+        self.nothing_trusted
     }
 
     /// Correct a batch in place and accumulate statistics. Records with a
@@ -745,18 +831,15 @@ impl Corrector {
 
 fn validate_records<'a>(reads: impl IntoIterator<Item = &'a Read>) -> io::Result<()> {
     for read in reads {
-        let marker_len = usize::from(!read.id.starts_with(b"@") && !read.id.starts_with(b">"));
-        if read.id.len() + marker_len + 1 >= crate::utils::MAX_ID_LENGTH
-            || read.seq.is_empty()
-            || read.seq.len() + 1 >= MAX_READ_LENGTH
-            || (!read.qual.is_empty() && read.qual.len() != read.seq.len())
-            || [&read.id, &read.seq, &read.qual]
-                .iter()
-                .any(|field| field.contains(&b'\n') || field.contains(&0))
+        check_record(read)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        if [&read.id, &read.seq, &read.qual]
+            .iter()
+            .any(|field| field.contains(&b'\n') || field.contains(&0))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid or oversized in-memory read",
+                "a read contains a line break or a NUL byte",
             ));
         }
     }
@@ -787,7 +870,12 @@ fn correct_batch(
     };
     thread::scope(|scope| {
         for _ in 1..workers {
-            scope.spawn(|| error_correction_thread(&arg));
+            // The workers share one queue, so any number of them can finish it.
+            let worker =
+                thread::Builder::new().spawn_scoped(scope, || error_correction_thread(&arg));
+            if worker.is_err() {
+                break;
+            }
         }
         error_correction_thread(&arg);
     });
@@ -805,15 +893,15 @@ fn correct_pipeline(
     let use_output_thread = options.threads >= 6;
     let workers = options.threads - 1 - usize::from(use_output_thread);
     thread::scope(|scope| {
-        let mut batch = Vec::with_capacity(capacity);
-        let mut spare = Some(Vec::with_capacity(capacity));
-        let mut spare_output = Some(Vec::with_capacity(capacity));
+        let mut batch = Vec::new();
+        let mut spare = Some(Vec::new());
+        let mut spare_output = Some(Vec::new());
         let mut output_state = Some((outputs, summary));
         let mut correction_worker: Option<thread::ScopedJoinHandle<'_, (Vec<Read>, usize, usize)>> =
             None;
         let mut output_worker: Option<thread::ScopedJoinHandle<'_, _>> = None;
         loop {
-            let (used, file_index) = reads.get_batch(&mut batch, capacity, true, true)?;
+            let (used, file_index) = reads.get_batch(&mut batch, capacity, true)?;
             let previous = correction_worker
                 .take()
                 .map(|worker| worker.join().unwrap());
@@ -825,30 +913,32 @@ fn correct_pipeline(
             if used > 0 {
                 let mut next = spare.take().or_else(|| spare_output.take()).unwrap();
                 std::mem::swap(&mut batch, &mut next);
-                correction_worker = Some(scope.spawn(move || {
-                    correct_batch(
-                        &mut next[..used],
-                        workers,
-                        options.kmer_length,
-                        correction_options,
-                        trusted_kmers,
-                    );
-                    (next, used, file_index)
-                }));
+                correction_worker =
+                    Some(thread::Builder::new().spawn_scoped(scope, move || {
+                        correct_batch(
+                            &mut next[..used],
+                            workers,
+                            options.kmer_length,
+                            correction_options,
+                            trusted_kmers,
+                        );
+                        (next, used, file_index)
+                    })?);
             }
             if let Some((previous, used, file_index)) = previous {
                 let (outputs, summary) = output_state.take().unwrap();
                 if use_output_thread {
-                    output_worker = Some(scope.spawn(move || {
-                        output_thread(OutputThreadArg {
-                            summary,
-                            read_batch: &previous[..used],
-                            options,
-                            outputs,
-                            file_index,
-                        })?;
-                        Ok::<_, io::Error>((previous, outputs, summary))
-                    }));
+                    output_worker =
+                        Some(thread::Builder::new().spawn_scoped(scope, move || {
+                            output_thread(OutputThreadArg {
+                                summary,
+                                read_batch: &previous[..used],
+                                options,
+                                outputs,
+                                file_index,
+                            })?;
+                            Ok::<_, io::Error>((previous, outputs, summary))
+                        })?);
                 } else {
                     output_thread(OutputThreadArg {
                         summary,
@@ -872,7 +962,12 @@ fn correct_pipeline(
 }
 
 fn validate(options: &Options) -> io::Result<()> {
-    validate_config(&CorrectionConfig::from(options))?;
+    let mut config = CorrectionConfig::from(options);
+    if options.load_trusted_kmers.is_some() {
+        // Alpha only matters for sampling.
+        config.alpha = None;
+    }
+    validate_config(&config)?;
     let invalid = |message| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     if options.read_files.is_empty() {
         return invalid("specify at least one -r input");
@@ -889,16 +984,28 @@ fn validate(options: &Options) -> io::Result<()> {
 fn validate_config(options: &CorrectionConfig) -> io::Result<()> {
     let invalid = |message| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     if !(1..=MAX_KMER_LENGTH).contains(&options.kmer_length) {
-        return invalid("k-mer length is outside the configured range");
+        return invalid("k-mer length must be between 1 and 32");
     }
-    if options.genome_size == 0 || options.threads == 0 {
-        return invalid("genome size and thread count must be positive");
+    if options.genome_size == 0 {
+        return invalid("genome size must be positive");
+    }
+    if !(1..=MAX_THREADS).contains(&options.threads) {
+        return invalid("thread count must be between 1 and 1024");
+    }
+    if options.max_correction.is_some_and(|limit| limit < 0) {
+        return invalid("the maximum correction count must not be negative");
+    }
+    if options
+        .new_quality
+        .is_some_and(|quality| !quality.is_ascii_graphic())
+    {
+        return invalid("the new quality must be a printable ASCII character");
     }
     if options
         .alpha
-        .is_some_and(|alpha| !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0)
+        .is_some_and(|alpha| !alpha.is_finite() || alpha <= 0.0)
     {
-        return invalid("alpha must be greater than zero and at most one");
+        return invalid("alpha must be a number greater than zero");
     }
     Ok(())
 }

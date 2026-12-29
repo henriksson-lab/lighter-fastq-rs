@@ -1,12 +1,16 @@
 //! Port of Store.h.
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::sync::RwLock;
 
 use crate::bloom_filter::{BloomFilter, BloomParameters, DEFAULT_SEED};
 use crate::kmer_code::{KmerCode, K_BLOCK_NUM};
 use crate::utils::CRand;
+
+/// Follows the table in a snapshot, and is itself followed by the k-mer length in
+/// one byte. Upstream writes neither, and ignores them when loading.
+const TRAILER: &[u8; 9] = b"lighter k";
 
 pub struct Store {
     bloom: BloomFilter,
@@ -34,6 +38,13 @@ impl Store {
         let mut store = Self::new(size, fprate, rng)?;
         store.exact = Some(RwLock::new(BTreeMap::new()));
         Ok(store)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match &self.exact {
+            Some(exact) => exact.read().unwrap().is_empty(),
+            None => self.bloom.has_no_bits_set(),
+        }
     }
 
     pub fn occupancy(&self) -> f64 {
@@ -109,14 +120,57 @@ impl Store {
         self.bloom.freeze();
     }
 
-    pub fn bloom_output(&self, path: &std::path::Path) -> io::Result<()> {
-        let mut output = BufWriter::new(File::create(path)?);
+    pub fn bloom_output(&self, file: File, kmer_length: usize) -> io::Result<()> {
+        let mut output = BufWriter::with_capacity(1 << 20, file);
         self.bloom.output(&mut output)?;
+        output.write_all(TRAILER)?;
+        output.write_all(&[kmer_length as u8])?;
         output.flush()
     }
 
-    pub fn bloom_input(&mut self, path: &std::path::Path) -> io::Result<()> {
-        self.bloom.input(BufReader::new(File::open(path)?))
+    /// Load a snapshot. Returns false if it does not record its k-mer length,
+    /// because upstream made it.
+    pub fn bloom_input(&mut self, path: &std::path::Path, kmer_length: usize) -> io::Result<bool> {
+        self.read_snapshot(path, kmer_length).map_err(|error| {
+            let reason = match error.kind() {
+                io::ErrorKind::UnexpectedEof => "it is too short for this genome size".into(),
+                _ => error.to_string(),
+            };
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "Could not load trusted kmers from {}: {reason}",
+                    path.display()
+                ),
+            )
+        })
+    }
+
+    fn read_snapshot(&mut self, path: &std::path::Path, kmer_length: usize) -> io::Result<bool> {
+        const LENGTH: usize = TRAILER.len() + 1;
+        let mut file = BufReader::new(File::open(path)?);
+        self.bloom.input(&mut file)?;
+        let mut rest = Vec::new();
+        file.take(LENGTH as u64 + 1).read_to_end(&mut rest)?;
+        if rest.is_empty() {
+            // The table of a slightly smaller genome can end where this one does
+            // only if its trailer was read as part of the table.
+            if self.bloom.table_end::<LENGTH>().starts_with(TRAILER) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            return Ok(false);
+        }
+        match rest.strip_prefix(TRAILER) {
+            Some(&[saved]) if usize::from(saved) == kmer_length => Ok(true),
+            Some(&[saved]) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("it was made with k-mer length {saved}, not {kmer_length}"),
+            )),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "it does not fit this genome size",
+            )),
+        }
     }
 
     pub fn clear(&mut self) -> i32 {
@@ -154,6 +208,29 @@ pub fn get_canonical_kmer_code(code: [u64; K_BLOCK_NUM], k: usize) -> [u64; K_BL
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a check, the trailer would pass for the end of the larger table.
+    #[test]
+    fn a_trailer_is_not_read_as_part_of_a_larger_table() -> io::Result<()> {
+        let bytes = |size| {
+            BloomParameters::new(size, 0.01, DEFAULT_SEED)
+                .optimal_parameters
+                .table_size
+                / 8
+        };
+        let (small, large) = (1000..1100)
+            .flat_map(|small| (small..1100).map(move |large| (small, large)))
+            .find(|&(small, large)| bytes(large) - bytes(small) == TRAILER.len() + 1)
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("lighter-{}-trailer", std::process::id()));
+        Store::new(small, 0.01, &mut CRand::new(1))?.bloom_output(File::create(&path)?, 17)?;
+        let same = Store::new(small, 0.01, &mut CRand::new(1))?.bloom_input(&path, 17);
+        let larger = Store::new(large, 0.01, &mut CRand::new(1))?.bloom_input(&path, 17);
+        std::fs::remove_file(path)?;
+        assert!(same?);
+        assert_eq!(larger.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        Ok(())
+    }
 
     #[test]
     fn canonical_code_matches_upstream_serial_reverse_complement() {

@@ -11,6 +11,7 @@ pub struct CorrectionOptions {
     pub allow_trimming: bool,
     pub new_quality: Option<u8>,
     pub bad_quality: u8,
+    pub ignore_quality: bool,
 }
 
 pub struct ErrorCorrectionThreadArg<'a, 'batch> {
@@ -19,5 +20,3 @@ pub struct ErrorCorrectionThreadArg<'a, 'batch> {
     pub read_batch: &'a Mutex<IterMut<'batch, Read>>,
     pub options: CorrectionOptions,
 }
-
-pub use crate::error_correction::{error_correction_thread, error_correction_wrapper};

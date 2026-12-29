@@ -1,6 +1,5 @@
 //! Port of utils.h.
 pub const MAX_READ_LENGTH: usize = 1024;
-pub const MAX_ID_LENGTH: usize = 512;
 pub const MAX_KMER_LENGTH: usize = 32;
 pub const READ_BUFFER_PER_THREAD: usize = 1024;
 

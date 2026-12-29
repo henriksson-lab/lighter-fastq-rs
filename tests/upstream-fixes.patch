@@ -1,0 +1,141 @@
+diff --git a/ErrorCorrection.cpp b/ErrorCorrection.cpp
+index 080daa8..adf9430 100644
+--- a/ErrorCorrection.cpp
++++ b/ErrorCorrection.cpp
+@@ -8,6 +8,7 @@ extern char numToNuc[26] ;
+ extern int MAX_CORRECTION ;
+ extern bool ALLOW_TRIMMING ;
+ extern int SET_NEW_QUAL ;
++extern bool IGNORE_QUAL ;
+ 
+ void *ErrorCorrection_Thread( void *arg )
+ {
+@@ -160,7 +161,7 @@ int CreateAnchor( char *read, char *qual, int *fix, bool *storedKmer, KmerCode &
+ 				//read[i] = c ;
+ 				//break ;
+ 			}
+-			else if ( max > 0 && max == maxLen && qual[0] != '\0' && qual[i] < qual[ maxLenStats[0] ] )
++			else if ( max > 0 && max == maxLen && !IGNORE_QUAL && qual[0] != '\0' && qual[i] < qual[ maxLenStats[0] ] )
+ 			{
+ 				maxLenStats[0] = i ;
+ 				maxLenStats[1] = j ;
+@@ -275,6 +276,10 @@ int ErrorCorrection( char *read, char *qual, KmerCode& kmerCode, int maxCorrecti
+ 		}
+ 	}
+ 
++	if ( tag != -1 )
++		for ( j = tag ; j < readLength ; ++j )
++			trusted[j] = true ;
++
+ 	if ( !hasAnchor )
+ 	{
+ 		createAnchorPos = CreateAnchor( read, qual, fix, storedKmer, kmerCode, kmers ) ;
+@@ -307,7 +312,7 @@ int ErrorCorrection( char *read, char *qual, KmerCode& kmerCode, int maxCorrecti
+ 		printf( "## %d\n", i ) ;
+ 		exit( 1 ) ;
+ 	}*/
+-	if ( i >= kmerCnt )
++	if ( i >= kmerCnt && createAnchorPos == -1 )
+ 		return 0 ;
+ 
+ 	// Find the first trusted kmer
+@@ -341,7 +346,7 @@ int ErrorCorrection( char *read, char *qual, KmerCode& kmerCode, int maxCorrecti
+ 		return -1 ;
+ 	}
+ 
+-	if ( longestStoredKmerCnt >= kmerCnt )
++	if ( longestStoredKmerCnt >= kmerCnt && createAnchorPos == -1 )
+ 	{
+ 		//printf( "0%s\n", read ) ;
+ 		return 0 ;
+@@ -962,14 +967,14 @@ int ErrorCorrection( char *read, char *qual, KmerCode& kmerCode, int maxCorrecti
+ 	for ( i = 0 ; i < readLength ; ++i )
+ 	{
+ 		int overCorrectWindow = 20 ;
+-		if ( i >= overCorrectWindow && ( fix[i - overCorrectWindow] >= 0 && read[i - overCorrectWindow] != 'N' ) )
++		if ( i >= overCorrectWindow && ( fix[i - overCorrectWindow] >= 0 && nucToNum[ read[i - overCorrectWindow] - 'A' ] != -1 ) )
+ 		{
+ 			if ( qual[0] != '\0' && qual[i - overCorrectWindow] <= badQuality )
+ 				correctCnt -= 0.5 ;
+ 			else
+ 				--correctCnt ;
+ 		}
+-		if ( fix[i] >= 0 && read[i] != 'N' )
++		if ( fix[i] >= 0 && nucToNum[ read[i] - 'A' ] != -1 )
+ 		{
+ 			if ( qual[0] != '\0' && qual[i] <= badQuality )
+ 				correctCnt += 0.5 ;
+diff --git a/GetKmers.cpp b/GetKmers.cpp
+index 02afeaf..3d0010f 100644
+--- a/GetKmers.cpp
++++ b/GetKmers.cpp
+@@ -295,6 +295,7 @@ void *StoreKmers_Thread( void *arg )
+ void StoreTrustedKmers( char *read, char *qual, int kmerLength, char badQuality, int *threshold,
+ 	KmerCode &kmerCode, Store *kmers, Store *trustedKmers )
+ {
++	if ( (int)strlen( read ) < kmerLength ) return ;
+ 	bool occur[MAX_READ_LENGTH] ;
+ 	bool trustedPosition[MAX_READ_LENGTH] ;
+ 	int i ;
+diff --git a/Reads.h b/Reads.h
+index 0a207ac..a9f5f55 100644
+--- a/Reads.h
++++ b/Reads.h
+@@ -78,6 +78,7 @@ class Reads
+ 
+ 		Reads(): fpUsed(0), currentFpInd(0)
+ 		{
++			memset( qual, 0, sizeof( qual ) ) ;
+ 			compressLevel = 1 ;
+ 			strcpy( outputDirectory, "./" ) ;
+ 		}
+@@ -192,6 +193,7 @@ class Reads
+ 			if ( FILE_TYPE[ currentFpInd ] == 0 )
+ 			{
+ 				lfp.Gets( seq, sizeof( seq ) ) ;
++				memset( qual, 0, sizeof( qual ) ) ;
+ 			}
+ 			else if ( FILE_TYPE[ currentFpInd ] == 1 )
+ 			{
+@@ -232,7 +234,7 @@ class Reads
+ 			if ( FILE_TYPE[ currentFpInd ] == 0 )
+ 			{
+ 				lfp.Gets( seq, sizeof( char ) * MAX_READ_LENGTH ) ;
+-				qual[0] = '\0' ;
++				memset( qual, 0, MAX_READ_LENGTH ) ;
+ 			}
+ 			else if ( FILE_TYPE[ currentFpInd ] == 1 )
+ 			{
+diff --git a/main.cpp b/main.cpp
+index 1134f51..d04432b 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -30,6 +30,7 @@ char numToNuc[26] = {'A', 'C', 'G', 'T'} ;
+ int MAX_CORRECTION ;
+ bool ALLOW_TRIMMING ;
+ int SET_NEW_QUAL ;
++bool IGNORE_QUAL = false ;
+ bool zlibVersionChecked = false ; 
+ 
+ struct _summary
+@@ -160,6 +161,11 @@ char GetBadQuality( Reads &reads )
+ 	{
+ 		if ( !reads.Next() )
+ 			break ;
++		if ( reads.qual[0] == '\0' )
++		{
++			--i ;
++			continue ;
++		}
+ 		++qualHisto[ (int)reads.qual[ strlen( reads.seq ) - 1 ] ] ;
+ 		++firstQualHisto[ (int)reads.qual[0] ] ;
+ 	}
+@@ -400,7 +406,7 @@ int main( int argc, char *argv[] )
+ 		}
+ 		else if ( !strcmp( "-noQual", argv[i] ) )
+ 		{
+-			ignoreQuality = true ;
++			ignoreQuality = true ; IGNORE_QUAL = true ;
+ 		}
+ 		else if ( !strcmp( "-newQual", argv[i] ) )
+ 		{

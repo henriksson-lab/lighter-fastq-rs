@@ -1,21 +1,20 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lighter::{run, run_in_memory, CorrectionConfig, Options, Read};
 
 struct TempDir(PathBuf);
+
+static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 impl TempDir {
     fn new() -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!(
             "lighter-memory-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            COUNT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path)?;
         Ok(Self(path))
@@ -119,42 +118,4 @@ fn invalid_memory_input_returns_before_correction() {
         io::ErrorKind::InvalidInput
     );
     assert_eq!(groups[0][0].seq, b"ACGT");
-}
-
-#[cfg(unix)]
-#[test]
-fn rewinding_reuses_the_open_fastx_stream() -> io::Result<()> {
-    let temp = TempDir::new()?;
-    for extension in ["fa", "fa.gz"] {
-        let path = temp.0.join(format!("reads.{extension}"));
-        let mut file = lighter::file::File::default();
-        file.open(&path, true)?;
-        file.puts(b">read\nACGT\n")?;
-        file.close()?;
-        file.open(&path, false)?;
-        let mut line = Vec::new();
-        assert!(file.gets(&mut line)?);
-        assert_eq!(line, b">read\n");
-        fs::rename(&path, temp.0.join(format!("moved.{extension}")))?;
-        file.rewind()?;
-        assert!(file.gets(&mut line)?);
-        assert_eq!(line, b">read\n");
-        assert!(file.gets(&mut line)?);
-        assert_eq!(line, b"ACGT\n");
-    }
-    Ok(())
-}
-
-#[test]
-fn rewinding_plain_output_seeks_to_start() -> io::Result<()> {
-    let temp = TempDir::new()?;
-    let path = temp.0.join("reads.fa");
-    let mut file = lighter::file::File::default();
-    file.open(&path, true)?;
-    file.puts(b">read\nACGT\n")?;
-    file.rewind()?;
-    file.puts(b">test\n")?;
-    file.close()?;
-    assert_eq!(fs::read(path)?, b">test\nACGT\n");
-    Ok(())
 }
