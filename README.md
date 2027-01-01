@@ -1,4 +1,4 @@
-# lighter-rs
+# lighter-fastq-rs
 
 A Rust translation of [Lighter v1.1.3](https://github.com/mourisl/Lighter/tree/d8621db12352895662404b38a4b61862eaf60f6a)
 (`d8621db`; upstream has only changed its README since) for correcting sequencing reads using sampled k-mers and Bloom
@@ -62,7 +62,7 @@ Construct records with `Read::new(id, sequence, quality)`. Training borrows the 
 > [doi.org/10.1186/s13059-014-0509-9](https://doi.org/10.1186/s13059-014-0509-9)
 
 When using the Rust port, also cite its repository and the release or Git
-commit you ran. [lighter-rs repository](https://github.com/henriksson-lab/lighter-rs)
+commit you ran. [lighter-fastq-rs repository](https://github.com/henriksson-lab/lighter-fastq-rs)
 
 ## License
 

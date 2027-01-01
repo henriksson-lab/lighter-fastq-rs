@@ -1,12 +1,12 @@
 [package]
-name = "lighter-rs"
+name = "lighter-fastq-rs"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 autobins = false
 license-file = "LICENSE"
 description = "Rust port of Lighter sequencing read error correction"
-repository = "https://github.com/henriksson-lab/lighter-rs"
+repository = "https://github.com/henriksson-lab/lighter-fastq-rs"
 
 [lib]
 name = "lighter"

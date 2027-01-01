@@ -1,6 +1,6 @@
 # Decisions to revisit
 
-Choices made while hardening lighter-rs where another choice was reasonable. Bugs
+Choices made while hardening lighter-fastq-rs where another choice was reasonable. Bugs
 in upstream Lighter are in `UPSTREAM_BUGS.md`.
 
 ## 2026-12-29
