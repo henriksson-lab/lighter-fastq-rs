@@ -377,15 +377,17 @@ Fewer reads are corrected than with 2147483646. Rust does not overflow.
 - Evidence: reproduced
 - Location: main.cpp:669-674
 - Upstream: found in d8621db12352; latest checked: 517e187 (2026-12-29); reported: unknown
-- Port: reproduced
+- Port: fixed
 - Old ID: U2
 
 When the first filter's false-positive rate is above 0.1,
 the bad-quality threshold is raised by one. If most bases share one quality
 (binned or constant qualities) the new threshold can be that quality. Then every
-base is bad, no k-mer is trusted, and every read is unfixable. Rust adds a
-warning (LIGHTER-D005). Setting `-maxcor` turns the adjustment off. D11 in [DECISIONS.md](DECISIONS.md) has the
-reasons for keeping it.
+base is bad, no k-mer is trusted, and every read is unfixable.
+
+Rust keeps the threshold if more than half of the bases in the first 1,000,000 reads would be
+bad after raising it, and says so in the log. `-maxcor` is still raised. Otherwise the adjustment is that of upstream.
+See D11 in [DECISIONS.md](DECISIONS.md).
 
 ### LIGHTER-B022: `-loadTrustedKmers` does not repeat the adjustments for high error rates
 - Type: logic
@@ -397,12 +399,15 @@ reasons for keeping it.
 - Evidence: read
 - Location: main.cpp:549-724
 - Upstream: found in d8621db12352; latest checked: 517e187 (2026-12-29); reported: unknown
-- Port: reproduced
+- Port: fixed
 - Old ID: U18
 
 The `-maxcor` and quality adjustments made for high error rates are not repeated, so saving and then loading can give fewer
-corrections than one run. The snapshot does not hold the values, and those from
-C++ could not have them. The log of the saving run shows them.
+corrections than one run. The snapshot does not hold the values. The log of the saving run shows them.
+
+Rust adds one byte to the snapshot that tells whether the error rate was high (LIGHTER-D006), and then makes the same
+adjustments when loading, unless `-maxcor` is given. C++ ignores the byte. Files from C++ and from Rust up to 0.2.0 do not
+have it. They still load, without adjustments and with a warning that these are unknown.
 
 ### LIGHTER-B023: Reads with only a bad or trimmed end count as "error-free" in the summary
 - Type: logic
@@ -414,10 +419,13 @@ C++ could not have them. The log of the saving run shows them.
 - Evidence: read
 - Location: main.cpp:214-229, UpdateSummary
 - Upstream: found in d8621db12352; latest checked: 517e187 (2026-12-29); reported: unknown
-- Port: reproduced
+- Port: fixed
 - Old ID: U19
 
 The read headers are right.
+
+Rust counts a read as error-free only if nothing is added to its header. The average number of corrections for reads with
+errors changes with it. The corrected reads are the same.
 
 ### LIGHTER-B024: Whether qualities set a threshold depends on the first `-r` file
 - Type: logic
@@ -429,7 +437,10 @@ The read headers are right.
 - Evidence: read
 - Location: main.cpp:154, GetBadQuality; Reads.h:163, HasQuality
 - Upstream: found in d8621db12352; latest checked: 517e187 (2026-12-29); reported: unknown
-- Port: reproduced
+- Port: fixed
 - Old ID: U21
 
 If it is FASTA, "No quality score used" also applies to later FASTQ files.
+
+Rust takes the threshold from the reads that have qualities, whatever the order of the files. There is still one
+threshold for all files (U29 in [DECISIONS.md](DECISIONS.md)).

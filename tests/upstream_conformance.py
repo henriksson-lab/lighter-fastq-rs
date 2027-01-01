@@ -126,6 +126,7 @@ def check(workdir, upstream, rust):
         ("fasta", [fasta], ["-k", 25, genome_size, ".1", "-t", 4]),
         ("dotfile", [dotfile], ["-k", 21, genome_size, ".1"]),
         ("mixed", [mates[0], fasta], ["-k", 21, genome_size, ".1"]),
+        ("fasta-first", [fasta, mates[0]], ["-k", 21, genome_size, ".1"]),
         ("short", [short], ["-k", 31, 6000, ".15"]),
         ("short-noqual", [short], ["-k", 31, 6000, ".15", "-noQual", "-t", 4]),
         ("high-error", [fastq_flat], ["-k", 21, genome_size // 2, ".05"]),
@@ -136,9 +137,8 @@ def check(workdir, upstream, rust):
         expected_summary = run(upstream, reference, reads, options)
         actual_summary = run(rust, actual, reads, options)
         assert expected_summary == actual_summary, (expected_summary, actual_summary)
-        # The raised quality threshold makes every base bad here (LIGHTER-B021).
-        nothing_corrected = name == "high-error"
-        assert ("Corrected 0 bases" in actual_summary) == nothing_corrected, name
+        # In high-error, a raised quality threshold would make every base bad (LIGHTER-B021).
+        assert "Corrected 0 bases" not in actual_summary, name
         compare_reads(reference, actual)
         print(f"{name}: matching reads and correction summary", flush=True)
 
@@ -149,7 +149,8 @@ def check(workdir, upstream, rust):
         run(upstream, workdir / f"save-cpp-{threads}", mates, [*options, "-saveTrustedKmers", cpp_filter])
         run(rust, workdir / f"save-rust-{threads}", mates, [*options, "-saveTrustedKmers", rust_filter])
         kmer_length = options[options.index("-k") + 1] if "-k" in options else options[options.index("-K") + 1]
-        trailer = b"lighter k" + bytes([int(kmer_length)])
+        # The last byte tells that the error rate is not high.
+        trailer = b"lighter k" + bytes([int(kmer_length), 0])
         assert cpp_filter.read_bytes() + trailer == rust_filter.read_bytes(), threads
 
         inputs = [(upstream, rust_filter), (rust, cpp_filter)]

@@ -4,6 +4,7 @@ A Rust translation of [Lighter v1.1.3](https://github.com/mourisl/Lighter/tree/d
 (`d8621db`; upstream has only changed its README since) for correcting sequencing reads using sampled k-mers and Bloom
 filters. The package provides the `lighter` executable and library.
 
+* Unreleased: fixed four more bugs of upstream (LIGHTER-B021 to B024 in the [list](UPSTREAM_BUGS.md)). Output differs for reads with binned or constant qualities and a high error rate, if the first of several files is FASTA, and after `-loadTrustedKmers`. Fewer reads count as error-free in the summary.
 * 2026-12-29: 0.2.0: Audit rounds fixed bugs, panics and ways to lose files, including bugs inherited from upstream ([list](UPSTREAM_BUGS.md)), so output can differ from C++ for some reads. Lower memory use. API change: only the root-level API is public (choices to revisit are in [DECISIONS.md](DECISIONS.md)).
 * 2026-12-13 — Moved out of the Shovill workspace into a standalone Cargo package.
 

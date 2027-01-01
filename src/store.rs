@@ -9,8 +9,18 @@ use crate::kmer_code::{KmerCode, K_BLOCK_NUM};
 use crate::utils::CRand;
 
 /// Follows the table in a snapshot, and is itself followed by the k-mer length in
-/// one byte. Upstream writes neither, and ignores them when loading.
+/// one byte, and by 1 or 0 for a high error rate or not. Versions up to 0.2.0 do not
+/// write the last byte. Upstream writes none of this, and ignores it when loading.
 const TRAILER: &[u8; 9] = b"lighter k";
+
+/// What a snapshot says about the run that saved it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// False for the files of upstream.
+    pub has_kmer_length: bool,
+    /// Whether the settings are adjusted for many errors, if recorded.
+    pub high_error_rate: Option<bool>,
+}
 
 pub struct Store {
     bloom: BloomFilter,
@@ -120,17 +130,26 @@ impl Store {
         self.bloom.freeze();
     }
 
-    pub fn bloom_output(&self, file: File, kmer_length: usize) -> io::Result<()> {
+    pub fn bloom_output(
+        &self,
+        file: File,
+        kmer_length: usize,
+        high_error_rate: bool,
+    ) -> io::Result<()> {
         let mut output = BufWriter::with_capacity(1 << 20, file);
         self.bloom.output(&mut output)?;
         output.write_all(TRAILER)?;
-        output.write_all(&[kmer_length as u8])?;
+        output.write_all(&[kmer_length as u8, high_error_rate.into()])?;
         output.flush()
     }
 
-    /// Load a snapshot. Returns false if it does not record its k-mer length,
-    /// because upstream made it.
-    pub fn bloom_input(&mut self, path: &std::path::Path, kmer_length: usize) -> io::Result<bool> {
+    /// Load a snapshot. Fails if it was made with another k-mer length, unless it
+    /// does not record it because upstream made it.
+    pub fn bloom_input(
+        &mut self,
+        path: &std::path::Path,
+        kmer_length: usize,
+    ) -> io::Result<Snapshot> {
         self.read_snapshot(path, kmer_length).map_err(|error| {
             let reason = match error.kind() {
                 io::ErrorKind::UnexpectedEof => "it is too short for this genome size".into(),
@@ -146,8 +165,13 @@ impl Store {
         })
     }
 
-    fn read_snapshot(&mut self, path: &std::path::Path, kmer_length: usize) -> io::Result<bool> {
-        const LENGTH: usize = TRAILER.len() + 1;
+    fn read_snapshot(
+        &mut self,
+        path: &std::path::Path,
+        kmer_length: usize,
+    ) -> io::Result<Snapshot> {
+        const OLD_LENGTH: usize = TRAILER.len() + 1;
+        const LENGTH: usize = TRAILER.len() + 2;
         let mut file = BufReader::new(File::open(path)?);
         self.bloom.input(&mut file)?;
         let mut rest = Vec::new();
@@ -155,22 +179,36 @@ impl Store {
         if rest.is_empty() {
             // The table of a slightly smaller genome can end where this one does
             // only if its trailer was read as part of the table.
-            if self.bloom.table_end::<LENGTH>().starts_with(TRAILER) {
+            if self.bloom.table_end::<LENGTH>().starts_with(TRAILER)
+                || self.bloom.table_end::<OLD_LENGTH>().starts_with(TRAILER)
+            {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            return Ok(false);
+            return Ok(Snapshot {
+                has_kmer_length: false,
+                high_error_rate: None,
+            });
         }
-        match rest.strip_prefix(TRAILER) {
-            Some(&[saved]) if usize::from(saved) == kmer_length => Ok(true),
-            Some(&[saved]) => Err(io::Error::new(
+        let (saved, high_error_rate) = match rest.strip_prefix(TRAILER) {
+            Some(&[saved]) => (saved, None),
+            Some(&[saved, high @ (0 | 1)]) => (saved, Some(high == 1)),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "it does not fit this genome size",
+                ))
+            }
+        };
+        if usize::from(saved) != kmer_length {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("it was made with k-mer length {saved}, not {kmer_length}"),
-            )),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "it does not fit this genome size",
-            )),
+            ));
         }
+        Ok(Snapshot {
+            has_kmer_length: true,
+            high_error_rate,
+        })
     }
 
     pub fn clear(&mut self) -> i32 {
@@ -218,17 +256,28 @@ mod tests {
                 .table_size
                 / 8
         };
-        let (small, large) = (1000..1100)
-            .flat_map(|small| (small..1100).map(move |large| (small, large)))
-            .find(|&(small, large)| bytes(large) - bytes(small) == TRAILER.len() + 1)
-            .unwrap();
         let path = std::env::temp_dir().join(format!("lighter-{}-trailer", std::process::id()));
-        Store::new(small, 0.01, &mut CRand::new(1))?.bloom_output(File::create(&path)?, 17)?;
-        let same = Store::new(small, 0.01, &mut CRand::new(1))?.bloom_input(&path, 17);
-        let larger = Store::new(large, 0.01, &mut CRand::new(1))?.bloom_input(&path, 17);
-        std::fs::remove_file(path)?;
-        assert!(same?);
-        assert_eq!(larger.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        // Versions up to 0.2.0 wrote one byte less.
+        for (missing, high_error_rate) in [(0, Some(true)), (1, None)] {
+            let length = TRAILER.len() + 2 - missing;
+            let (small, large) = (1000..1100)
+                .flat_map(|small| (small..1100).map(move |large| (small, large)))
+                .find(|&(small, large)| bytes(large) - bytes(small) == length)
+                .unwrap();
+            let store = |size| Store::new(size, 0.01, &mut CRand::new(1));
+            store(small)?.bloom_output(File::create(&path)?, 17, true)?;
+            let file = File::options().write(true).open(&path)?;
+            file.set_len(file.metadata()?.len() - missing as u64)?;
+            let same = store(small)?.bloom_input(&path, 17);
+            let larger = store(large)?.bloom_input(&path, 17);
+            std::fs::remove_file(&path)?;
+            let expected = Snapshot {
+                has_kmer_length: true,
+                high_error_rate,
+            };
+            assert_eq!(same?, expected);
+            assert_eq!(larger.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        }
         Ok(())
     }
 

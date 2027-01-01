@@ -209,17 +209,19 @@ fn get_good_quality(reads: &mut Reads) -> io::Result<u8> {
     Ok(300_u16 as u8)
 }
 
-/// The quality at or below which a base counts as bad.
-fn get_bad_quality<S: TrainingReads>(reads: &mut S) -> io::Result<u8> {
+/// The quality at or below which a base counts as bad, and whether it can be
+/// raised by one without making most bases bad.
+fn get_bad_quality<S: TrainingReads>(reads: &mut S) -> io::Result<(u8, bool)> {
     if !reads.has_quality() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let mut last_histogram = [0; 300];
     let mut first_histogram = [0; 300];
+    let mut base_histogram = [0_u64; 256];
     let mut record = S::Record::default();
     let mut total = 0;
     while total < 1_000_000 && reads.next_record(&mut record)? {
-        // FASTA reads that follow a FASTQ file have no say in the threshold.
+        // FASTA reads in the same run have no say in the threshold.
         // Upstream counts the last quality string again for each of them.
         let (Some(&first), Some(&last)) =
             (record.as_ref().qual.first(), record.as_ref().qual.last())
@@ -228,10 +230,13 @@ fn get_bad_quality<S: TrainingReads>(reads: &mut S) -> io::Result<u8> {
         };
         last_histogram[usize::from(last)] += 1;
         first_histogram[usize::from(first)] += 1;
+        for &quality in &record.as_ref().qual {
+            base_histogram[usize::from(quality)] += 1;
+        }
         total += 1;
     }
     if total == 0 {
-        return Ok(0);
+        return Ok((0, false));
     }
     let percentile = |histogram: [i32; 300]| {
         let mut count = 0;
@@ -244,7 +249,11 @@ fn get_bad_quality<S: TrainingReads>(reads: &mut S) -> io::Result<u8> {
         300
     };
     let bad = percentile(last_histogram).min(percentile(first_histogram).saturating_sub(1)) as u8;
-    Ok(bad)
+    let bases: u64 = base_histogram.iter().sum();
+    let bad_if_raised: u64 = base_histogram[..=usize::from(bad.saturating_add(1))]
+        .iter()
+        .sum();
+    Ok((bad, bad_if_raised <= bases / 2))
 }
 
 fn infer_alpha<S: TrainingReads>(reads: &mut S, genome_size: u64) -> io::Result<f64> {
@@ -263,7 +272,10 @@ fn print_log(message: &str) {
 
 fn update_summary(read: &Read, discard: bool, allow_trimming: bool, summary: &mut Summary) {
     if read.correction == 0 {
-        summary.error_free_reads += 1;
+        // Upstream also counts reads whose ends are bad.
+        if read.bad_prefix == 0 && read.bad_suffix == 0 {
+            summary.error_free_reads += 1;
+        }
     } else if read.correction > 0 {
         summary.corrected_bases += read.correction as u64;
     } else if discard {
@@ -460,7 +472,7 @@ pub fn run(options: &Options) -> io::Result<Summary> {
 
     print_log("=============Start====================");
     let config = CorrectionConfig::from(options);
-    let (trusted_kmers, correction_options, _) = train(
+    let (trusted_kmers, correction_options, training) = train(
         &mut reads,
         &config,
         options.load_trusted_kmers.as_deref(),
@@ -468,7 +480,11 @@ pub fn run(options: &Options) -> io::Result<Summary> {
     )?;
     if let Some((path, snapshot)) = snapshot {
         trusted_kmers
-            .bloom_output(snapshot.start()?, options.kmer_length)
+            .bloom_output(
+                snapshot.start()?,
+                options.kmer_length,
+                training.high_error_rate,
+            )
             .map_err(|error| with_path(path, error))?;
         print_log(&format!(
             "The trusted kmers are saved in file {}.",
@@ -535,13 +551,21 @@ pub fn run(options: &Options) -> io::Result<Summary> {
     Ok(summary)
 }
 
+/// What training found out about the reads.
+struct Training {
+    nothing_trusted: bool,
+    /// Whether the first filter was so full that Lighter adjusts its settings.
+    high_error_rate: bool,
+}
+
 fn train<S: TrainingReads>(
     reads: &mut S,
     options: &CorrectionConfig,
     loading: Option<&std::path::Path>,
     log: impl Fn(&str),
-) -> io::Result<(Store, CorrectionOptions, bool)> {
+) -> io::Result<(Store, CorrectionOptions, Training)> {
     let nothing_trusted;
+    let high_error_rate;
     let mut alpha = options.alpha.unwrap_or(-1.0);
     if options.alpha.is_none() && loading.is_none() {
         log("Scanning the input files to infer alpha(sampling rate)");
@@ -563,8 +587,8 @@ fn train<S: TrainingReads>(
     let mut kmers = Store::new(bloom_size, 0.01, &mut rng)?;
     let mut trusted_kmers = Store::new(bloom_size, 0.0005, &mut rng)?;
     trusted_kmers.set_num_of_threads(options.threads);
-    let mut bad_quality = if options.ignore_quality {
-        0
+    let (mut bad_quality, can_raise_bad_quality) = if options.ignore_quality {
+        (0, false)
     } else {
         get_bad_quality(reads)?
     };
@@ -579,15 +603,40 @@ fn train<S: TrainingReads>(
     reads.rewind()?;
 
     let mut max_correction = options.max_correction.unwrap_or(4);
+    let mut adjust_for_errors = |bad_quality: &mut u8| {
+        if options.max_correction.is_some() {
+            return;
+        }
+        max_correction += 1;
+        if *bad_quality != 0 && can_raise_bad_quality {
+            *bad_quality = bad_quality.saturating_add(1);
+            log(&format!("The error rate is high. Lighter adjusts -maxcor to {max_correction} and bad quality threshold to \"{}\".", char::from(*bad_quality)));
+        } else {
+            log(&format!(
+                "The error rate is high. Lighter adjusts -maxcor to {max_correction}."
+            ));
+            if *bad_quality != 0 {
+                log("The bad quality threshold stays the same, as raising it would make most bases bad.");
+            }
+        }
+    };
     let mut kmer_code = KmerCode::new(options.kmer_length);
     if let Some(path) = loading {
-        if !trusted_kmers.bloom_input(path, options.kmer_length)? {
+        let snapshot = trusted_kmers.bloom_input(path, options.kmer_length)?;
+        if !snapshot.has_kmer_length {
             log("The file does not record its kmer length. It must be the one used now.");
         }
         log(&format!(
             "Finish loading trusted kmers from file {}.",
             path.display()
         ));
+        if snapshot.high_error_rate.is_none() && options.max_correction.is_none() {
+            log("WARNING: the file does not record whether the error rate was high, so it is unknown if -maxcor and the bad quality threshold were adjusted. They are not adjusted now. If the log of the run that saved it shows an adjustment, save the kmers again to get the result of a single run.");
+        }
+        high_error_rate = snapshot.high_error_rate.unwrap_or(false);
+        if high_error_rate {
+            adjust_for_errors(&mut bad_quality);
+        }
         nothing_trusted = trusted_kmers.is_empty();
         if nothing_trusted {
             log("WARNING: the loaded file has no trusted kmer, so no read can be corrected.");
@@ -665,16 +714,9 @@ fn train<S: TrainingReads>(
         log(&format!(
             "Bloom filter A's false positive rate: {table_afp:.6}"
         ));
-        if options.max_correction.is_none() && table_afp > 0.1 {
-            max_correction += 1;
-            if bad_quality != 0 {
-                bad_quality = bad_quality.saturating_add(1);
-                log(&format!("The error rate is high. Lighter adjusts -maxcor to {max_correction} and bad quality threshold to \"{}\".", char::from(bad_quality)));
-            } else {
-                log(&format!(
-                    "The error rate is high. Lighter adjusts -maxcor to {max_correction}."
-                ));
-            }
+        high_error_rate = table_afp > 0.1;
+        if high_error_rate {
+            adjust_for_errors(&mut bad_quality);
         }
         reads.rewind()?;
         if options.threads == 1 {
@@ -733,7 +775,10 @@ fn train<S: TrainingReads>(
             bad_quality,
             ignore_quality: options.ignore_quality,
         },
-        nothing_trusted,
+        Training {
+            nothing_trusted,
+            high_error_rate,
+        },
     ))
 }
 
@@ -780,12 +825,12 @@ impl Corrector {
     pub fn train(source: &mut impl TrainingReads, config: &CorrectionConfig) -> io::Result<Self> {
         validate_config(config)?;
         source.rewind()?;
-        let (trusted, options, nothing_trusted) = train(source, config, None, |_| {})?;
+        let (trusted, options, training) = train(source, config, None, |_| {})?;
         Ok(Self {
             trusted,
             config: config.clone(),
             options,
-            nothing_trusted,
+            nothing_trusted: training.nothing_trusted,
         })
     }
 

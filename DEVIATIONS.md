@@ -55,12 +55,12 @@ about 40-55% larger than upstream's, and saved at most about 10% of the CPU time
 - Here: a warning, and `Corrector::nothing_trusted` for library users
 - Old ID: U20
 
-This happens with LIGHTER-B021, and as a limit of the method (U20 in [DECISIONS.md](DECISIONS.md)).
+This is a limit of the method (U20 in [DECISIONS.md](DECISIONS.md)). In upstream it also happens with LIGHTER-B021.
 
-### LIGHTER-D006: Saved trusted k-mers end with the k-mer length
+### LIGHTER-D006: Saved trusted k-mers end with the k-mer length and whether the error rate was high
 - Reason: feature
 - Output: formatting
-- Upstream: does not store it, and ignores it when loading
-- Here: appended to the file, and checked when loading
+- Upstream: does not store them, and ignores them when loading
+- Here: appended to the file; the length is checked when loading, and the error rate decides on adjustments
 
-See LIGHTER-B006.
+See LIGHTER-B006 and LIGHTER-B022. Rust up to 0.2.0 does not accept files with the second value.

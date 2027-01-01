@@ -78,7 +78,7 @@ index 02afeaf..3d0010f 100644
  	bool trustedPosition[MAX_READ_LENGTH] ;
  	int i ;
 diff --git a/Reads.h b/Reads.h
-index 0a207ac..a9f5f55 100644
+index 0a207ac..96f4793 100644
 --- a/Reads.h
 +++ b/Reads.h
 @@ -78,6 +78,7 @@ class Reads
@@ -89,7 +89,19 @@ index 0a207ac..a9f5f55 100644
  			compressLevel = 1 ;
  			strcpy( outputDirectory, "./" ) ;
  		}
-@@ -192,6 +193,7 @@ class Reads
+@@ -163,7 +164,10 @@ class Reads
+ 
+ 		bool HasQuality()
+ 		{
+-			return ( FILE_TYPE[ currentFpInd ] != 0  ) ;
++			for ( int i = 0 ; i < fpUsed ; ++i )
++				if ( FILE_TYPE[i] != 0 )
++					return true ;
++			return false ;
+ 		}
+ 
+ 		void Rewind() 
+@@ -192,6 +196,7 @@ class Reads
  			if ( FILE_TYPE[ currentFpInd ] == 0 )
  			{
  				lfp.Gets( seq, sizeof( seq ) ) ;
@@ -97,7 +109,7 @@ index 0a207ac..a9f5f55 100644
  			}
  			else if ( FILE_TYPE[ currentFpInd ] == 1 )
  			{
-@@ -232,7 +234,7 @@ class Reads
+@@ -232,7 +237,7 @@ class Reads
  			if ( FILE_TYPE[ currentFpInd ] == 0 )
  			{
  				lfp.Gets( seq, sizeof( char ) * MAX_READ_LENGTH ) ;
@@ -107,7 +119,7 @@ index 0a207ac..a9f5f55 100644
  			else if ( FILE_TYPE[ currentFpInd ] == 1 )
  			{
 diff --git a/main.cpp b/main.cpp
-index 1134f51..d04432b 100644
+index 1134f51..968e48e 100644
 --- a/main.cpp
 +++ b/main.cpp
 @@ -30,6 +30,7 @@ char numToNuc[26] = {'A', 'C', 'G', 'T'} ;
@@ -118,7 +130,25 @@ index 1134f51..d04432b 100644
  bool zlibVersionChecked = false ; 
  
  struct _summary
-@@ -160,6 +161,11 @@ char GetBadQuality( Reads &reads )
+@@ -144,9 +145,11 @@ char GetGoodQuality( Reads &reads )
+ 	return (char)i ;
+ }
+ 
+-char GetBadQuality( Reads &reads )
++char GetBadQuality( Reads &reads, bool &canRaise )
+ {
+ 	int i ;
++	uint64_t baseHisto[300], baseCnt = 0, badIfRaised = 0 ;
++	canRaise = false ;
+ 	int qualHisto[300], firstQualHisto[300] ;
+ 	int totalCnt, cnt ;
+ 	int t1, t2 ;
+@@ -156,12 +159,20 @@ char GetBadQuality( Reads &reads )
+ 
+ 	memset( qualHisto, 0, sizeof( qualHisto ) ) ;
+ 	memset( firstQualHisto, 0, sizeof( firstQualHisto )) ;
++	memset( baseHisto, 0, sizeof( baseHisto ) ) ;
+ 	for ( i = 0 ; i < 1000000 ; ++i )
  	{
  		if ( !reads.Next() )
  			break ;
@@ -129,8 +159,63 @@ index 1134f51..d04432b 100644
 +		}
  		++qualHisto[ (int)reads.qual[ strlen( reads.seq ) - 1 ] ] ;
  		++firstQualHisto[ (int)reads.qual[0] ] ;
++		for ( char *q = reads.qual ; *q ; ++q )
++			++baseHisto[ (int)*q ] ;
  	}
-@@ -400,7 +406,7 @@ int main( int argc, char *argv[] )
+ 
+ 	totalCnt = i ;
+@@ -182,7 +193,16 @@ char GetBadQuality( Reads &reads )
+ 			break ;
+ 	}
+ 	t2 = i ;
+-	return (char)( t2 < t1 ? t2 : t1 ) ;
++	if ( t1 < t2 )
++		t2 = t1 ;
++	for ( i = 0 ; i < 300 ; ++i )
++	{
++		baseCnt += baseHisto[i] ;
++		if ( i <= t2 + 1 )
++			badIfRaised += baseHisto[i] ;
++	}
++	canRaise = ( badIfRaised <= baseCnt / 2 ) ;
++	return (char)t2 ;
+ }
+ 
+ double InferAlpha( Reads &reads, uint64_t genomeSize ) 
+@@ -211,10 +231,13 @@ void PrintLog( const char *log )
+ 	//fclose( fp ) ;
+ }
+ 
+-void UpdateSummary( char *seq, int correction, int badSuffix, bool paraDiscard, struct _summary &summary ) 
++void UpdateSummary( char *seq, int correction, int badPrefix, int badSuffix, bool paraDiscard, struct _summary &summary ) 
+ {
+ 	if ( correction == 0 )
+-		++summary.errorFreeReadsCnt ;			
++	{
++		if ( badPrefix == 0 && badSuffix == 0 )
++			++summary.errorFreeReadsCnt ;
++	}
+ 	else if ( correction > 0 )
+ 		summary.corrCnt += correction ;	
+ 	else if ( paraDiscard ) // tmp < 0
+@@ -254,7 +277,7 @@ void *Output_Thread( void *arg )
+ 	
+ 	//fprintf( stderr, "hi\n"  ) ;
+ 	for ( i = 0 ; i < batchSize ; ++i )
+-		UpdateSummary( readBatch[i].seq, readBatch[i].correction, readBatch[i].badSuffix, myArg->paraDiscard, *( myArg->summary ) ) ;			
++		UpdateSummary( readBatch[i].seq, readBatch[i].correction, readBatch[i].badPrefix, readBatch[i].badSuffix, myArg->paraDiscard, *( myArg->summary ) ) ;			
+ 	myArg->reads->OutputBatch( readBatch, batchSize, ALLOW_TRIMMING, myArg->fileInd ) ;
+ 	pthread_exit( NULL ) ;
+ 	return NULL ;
+@@ -271,6 +294,7 @@ int main( int argc, char *argv[] )
+ 	int threshold[MAX_KMER_LENGTH+1] ;
+ 	char goodQuality = '\0', badQuality = '\0' ;
+ 	int badPrefix, badSuffix ;
++	bool canRaiseBadQuality = false ;
+ 	bool paraDiscard ;
+ 	bool ignoreQuality, inferAlpha ; //stable ;
+ 	int zlibLevel ;
+@@ -400,7 +424,7 @@ int main( int argc, char *argv[] )
  		}
  		else if ( !strcmp( "-noQual", argv[i] ) )
  		{
@@ -139,3 +224,48 @@ index 1134f51..d04432b 100644
  		}
  		else if ( !strcmp( "-newQual", argv[i] ) )
  		{
+@@ -514,7 +538,7 @@ int main( int argc, char *argv[] )
+ 	//goodQuality = GetGoodQuality( reads ) ;
+ 	//reads.Rewind() ;
+ 	if ( ignoreQuality == false )
+-		badQuality = GetBadQuality( reads ) ;
++		badQuality = GetBadQuality( reads, canRaiseBadQuality ) ;
+ 	if ( badQuality != '\0' )
+ 	{
+ 		sprintf( buffer, "Bad quality threshold is \"%c\"", badQuality ) ;
+@@ -669,7 +693,7 @@ if ( loadTrustedKmers == NULL ) // a very long if state-ment, I avoid the indent
+ 	if ( setMaxCor == false && tableAFP > 0.1 )
+ 	{
+ 		++MAX_CORRECTION ;
+-		if ( badQuality != '\0' )
++		if ( badQuality != '\0' && canRaiseBadQuality )
+ 		{
+ 			++badQuality ;
+ 			sprintf( buffer, "The error rate is high. Lighter adjusts -maxcor to %d and bad quality threshold to \"%c\".", MAX_CORRECTION, badQuality ) ;
+@@ -766,7 +790,7 @@ if ( loadTrustedKmers == NULL ) // a very long if state-ment, I avoid the indent
+ 			//	
+ 			//else
+ 			//	readId[0] = '>' ;
+-			UpdateSummary( reads.seq, tmp, badSuffix, paraDiscard, summary ) ;			
++			UpdateSummary( reads.seq, tmp, badPrefix, badSuffix, paraDiscard, summary ) ;			
+ 
+ 			reads.Output( tmp, badPrefix, badSuffix, info, ALLOW_TRIMMING ) ;
+ 		}
+@@ -804,7 +828,7 @@ if ( loadTrustedKmers == NULL ) // a very long if state-ment, I avoid the indent
+ 				pthread_join( threads[i], &pthreadStatus ) ;
+ 			
+ 			for ( i = 0 ; i < batchSize ; ++i )
+-				UpdateSummary( readBatch[i].seq, readBatch[i].correction, readBatch[i].badSuffix, paraDiscard, summary ) ;			
++				UpdateSummary( readBatch[i].seq, readBatch[i].correction, readBatch[i].badPrefix, readBatch[i].badSuffix, paraDiscard, summary ) ;			
+ 			reads.OutputBatch( readBatch, batchSize, ALLOW_TRIMMING, fileInd ) ;
+ 		}
+ 
+@@ -883,7 +907,7 @@ if ( loadTrustedKmers == NULL ) // a very long if state-ment, I avoid the indent
+ 				if ( !useOutputThread )
+ 				{
+ 					for (  i = 0 ; i < batchSize[prevTag] ; ++i )
+-						UpdateSummary( readBatch[prevTag][i].seq, readBatch[prevTag][i].correction, readBatch[prevTag][i].badSuffix, paraDiscard, summary ) ;			
++						UpdateSummary( readBatch[prevTag][i].seq, readBatch[prevTag][i].correction, readBatch[prevTag][i].badPrefix, readBatch[prevTag][i].badSuffix, paraDiscard, summary ) ;			
+ 					reads.OutputBatch( readBatch[prevTag], batchSize[prevTag], ALLOW_TRIMMING, fileInd[prevTag] ) ;
+ 				}
+ 				else

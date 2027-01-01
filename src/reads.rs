@@ -497,10 +497,9 @@ impl Reads {
         self.output_directory = path;
     }
 
+    /// Upstream only looks at the first file.
     pub fn has_quality(&self) -> bool {
-        self.inputs
-            .get(self.current_fp_ind)
-            .is_some_and(|input| input.fastq)
+        self.inputs.iter().any(|input| input.fastq)
     }
 
     pub fn rewind(&mut self) -> io::Result<()> {
@@ -691,7 +690,7 @@ pub trait TrainingReads: Send {
     /// `as_ref` must return the same read each time until the record is refilled.
     type Record: AsRef<Read> + Default;
 
-    /// Whether the first nonempty read has qualities, which decides if they are used.
+    /// Whether any read has qualities. If not, the reads are not searched for them.
     fn has_quality(&self) -> bool;
     fn rewind(&mut self) -> io::Result<()>;
     fn next_record(&mut self, record: &mut Self::Record) -> io::Result<bool>;
@@ -760,8 +759,7 @@ impl<'a> TrainingReads for MemoryReads<'a> {
         self.groups
             .iter()
             .flatten()
-            .find(|read| !read.seq.is_empty())
-            .is_some_and(|read| !read.qual.is_empty())
+            .any(|read| !read.qual.is_empty())
     }
 
     fn rewind(&mut self) -> io::Result<()> {

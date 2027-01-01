@@ -104,14 +104,21 @@ fn a_snapshot_must_fit_the_run() {
         })
     };
     let expected = load(&saved, 17, 400).unwrap();
-    assert_eq!(expected.error_free_reads, 341);
+    // Of the 341 reads, 16 at the ends of the genome have a bad end.
+    assert_eq!(expected.error_free_reads, 325);
     let error = load(&saved, 19, 400).unwrap_err();
     assert!(error.to_string().contains("k-mer length 17"), "{error}");
     for genome_size in (380..420).filter(|&size| size != 400) {
         assert!(load(&saved, 17, genome_size).is_err(), "{genome_size}");
     }
-    // Upstream's files have no trailer.
+    // Versions up to 0.2.0 do not record the error rate.
     let mut contents = fs::read(&saved).unwrap();
+    contents.truncate(contents.len() - 1);
+    let old = temp.0.join("old");
+    fs::write(&old, &contents).unwrap();
+    assert_eq!(load(&old, 17, 400).unwrap(), expected);
+    assert!(load(&old, 19, 400).is_err());
+    // Upstream's files have no trailer.
     contents.truncate(contents.len() - 10);
     let upstream = temp.0.join("upstream");
     fs::write(&upstream, &contents).unwrap();
@@ -119,6 +126,154 @@ fn a_snapshot_must_fit_the_run() {
     contents.push(0);
     fs::write(&upstream, &contents).unwrap();
     assert!(load(&upstream, 17, 400).is_err());
+}
+
+/// 30 copies of each window of a genome that is set too small, so that the first
+/// filter is full, with errors of a low quality. `most` is the other quality.
+fn many_errors(most: u8) -> Vec<Read> {
+    let genome = genome(3000);
+    let mut reads = tiled(&genome, 100, 4);
+    for (i, read) in reads.iter_mut().enumerate() {
+        read.qual.fill(most);
+        if i % 3 == 0 {
+            let position = i * 7 % 100;
+            let base = &mut read.seq[position];
+            *base = if *base == b'A' { b'C' } else { b'A' };
+        }
+    }
+    reads
+}
+
+/// LIGHTER-B021: the raised threshold was the quality of every base.
+#[test]
+fn a_raised_quality_threshold_keeps_most_bases_good() {
+    for threads in [1, 4] {
+        let mut config = config(21, 1500, 0.05);
+        config.threads = threads;
+        let correct = |config: &CorrectionConfig| {
+            let mut group = many_errors(b'I');
+            let summary = run_in_memory(std::slice::from_mut(&mut group), config).unwrap();
+            (group, summary)
+        };
+        let adjusted = correct(&config);
+        assert!(adjusted.1.corrected_bases > 1000, "{:?}", adjusted.1);
+        // The correction limit is still raised.
+        config.max_correction = Some(5);
+        assert_eq!(adjusted, correct(&config));
+    }
+}
+
+/// LIGHTER-B022
+#[test]
+fn saving_and_loading_kmers_gives_the_result_of_one_run() {
+    let temp = TempDir::new("adjusted");
+    let input = temp.0.join("x.fq");
+    // Close errors, which only the raised limit of 5 accepts.
+    let mut reads = many_errors(b'I');
+    for read in reads.iter_mut().skip(50).step_by(500) {
+        for position in [40, 42, 44, 46, 48] {
+            let base = &mut read.seq[position];
+            *base = if *base == b'A' { b'C' } else { b'A' };
+        }
+    }
+    write_fastq(&input, &reads);
+    let saved = temp.0.join("kmers");
+    let correct = |save, load: Option<&Path>, max_correction| {
+        let summary = run(&Options {
+            read_files: vec![input.clone()],
+            kmer_length: 21,
+            genome_size: 1500,
+            alpha: Some(0.05),
+            max_correction,
+            output_directory: temp.0.clone(),
+            save_trusted_kmers: save,
+            load_trusted_kmers: load.map(Path::to_path_buf),
+            ..Options::default()
+        })
+        .unwrap();
+        (summary, fs::read(temp.0.join("x.cor.fq")).ok())
+    };
+    let expected = correct(None, None, None);
+    let limited = correct(None, None, Some(4));
+    assert_ne!(expected, limited);
+    correct(Some(saved.clone()), None, None);
+    assert_eq!(correct(None, Some(&saved), None), expected);
+    assert_eq!(correct(None, Some(&saved), Some(4)), limited);
+    // Without the last byte, as in older files, nothing is adjusted.
+    let mut contents = fs::read(&saved).unwrap();
+    assert_eq!(contents.pop(), Some(1));
+    fs::write(&saved, contents).unwrap();
+    assert_eq!(correct(None, Some(&saved), None), limited);
+}
+
+/// LIGHTER-B023
+#[test]
+fn reads_with_a_bad_end_are_not_error_free() {
+    let genome = genome(1000);
+    // The read goes on after the end of the genome, where no k-mer is trusted.
+    let sequence = [&genome[955..], b"ACGTTGCAACGTACG"].concat();
+    let count = |group: &[Read]| {
+        group
+            .iter()
+            .filter(|read| (read.correction, read.bad_prefix, read.bad_suffix) == (0, 0, 0))
+            .count() as u64
+    };
+    let mut group = tiled(&genome, 60, 3);
+    group.push(Read::new("@end", sequence, vec![b'I'; 60]));
+    let summary = run_in_memory(std::slice::from_mut(&mut group), &config(21, 1000, 0.2)).unwrap();
+    let last = group.last().unwrap();
+    assert!(last.correction == 0 && last.bad_suffix > 0, "{last:?}");
+    assert_eq!(summary.error_free_reads, count(&group));
+}
+
+/// LIGHTER-B024: FASTA reads have no say in whether qualities are used.
+#[test]
+fn qualities_count_whatever_the_first_file_is() {
+    let temp = TempDir::new("order");
+    let genome = genome(1000);
+    let (fasta, fastq) = (temp.0.join("a.fa"), temp.0.join("b.fq"));
+    let mut text = Vec::new();
+    for window in genome[..100].windows(50) {
+        text.extend_from_slice(b">a\n");
+        text.extend_from_slice(window);
+        text.push(b'\n');
+    }
+    fs::write(&fasta, text).unwrap();
+    // Every read over one position has a low quality there, so that its k-mers can
+    // only be trusted if qualities are ignored.
+    let mut reads = tiled(&genome, 50, 3);
+    for (i, read) in reads.iter_mut().enumerate() {
+        let start = i % 951;
+        if (451..=500).contains(&start) {
+            read.qual[500 - start] = b'!';
+        }
+        if start % 10 == 0 {
+            read.qual[0] = b'#';
+            read.qual[49] = b'#';
+        }
+    }
+    write_fastq(&fastq, &reads);
+    let bases: Vec<_> = genome[..100]
+        .windows(50)
+        .map(|window| Read::new(">a", window, ""))
+        .collect();
+    let correct = |ignore_quality| {
+        let options = Options {
+            read_files: vec![fasta.clone(), fastq.clone()],
+            kmer_length: 21,
+            genome_size: 1000,
+            alpha: Some(0.2),
+            ignore_quality,
+            output_directory: temp.0.clone(),
+            ..Options::default()
+        };
+        let summary = run(&options).unwrap();
+        let mut groups = [bases.clone(), reads.clone()];
+        let in_memory = run_in_memory(&mut groups, &CorrectionConfig::from(&options)).unwrap();
+        assert_eq!(summary, in_memory);
+        summary.error_free_reads
+    };
+    assert!(correct(false) < correct(true));
 }
 
 /// Hands out one record at a time.

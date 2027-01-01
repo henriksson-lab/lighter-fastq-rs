@@ -41,8 +41,10 @@ in [DEVIATIONS.md](DEVIATIONS.md).
   `wasm32-unknown-unknown`, where `run_in_memory` needs `threads = 1`.
 - **D10**: The version went from 1.1.3 to 0.2.0, because 1.x is not used for
   translations. The upstream version is in the README and in `lighter -v`.
-- **D11**: The automatic quality adjustment is that of upstream, although it can
-  turn off all correction (LIGHTER-B021). *Alternative:* choose the trusted k-mers with the
+- **D11**: The automatic quality adjustment is that of upstream, unless it would make more
+  than half of the bases bad. That could turn off all correction (LIGHTER-B021). Half is
+  our choice: it means that one quality is that of most bases, as with binned or constant
+  qualities. *Alternative:* choose the trusted k-mers with the
   original threshold. *Why not:* it is a deliberate step of the method, and this
   is a translation. In simulations the alternative left fewer errors overall
   (672,000 instead of 1,156,000), but more in some cases.
