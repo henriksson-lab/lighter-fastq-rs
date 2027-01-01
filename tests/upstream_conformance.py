@@ -136,7 +136,7 @@ def check(workdir, upstream, rust):
         expected_summary = run(upstream, reference, reads, options)
         actual_summary = run(rust, actual, reads, options)
         assert expected_summary == actual_summary, (expected_summary, actual_summary)
-        # The raised quality threshold makes every base bad here (U2).
+        # The raised quality threshold makes every base bad here (LIGHTER-B021).
         nothing_corrected = name == "high-error"
         assert ("Corrected 0 bases" in actual_summary) == nothing_corrected, name
         compare_reads(reference, actual)
