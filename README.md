@@ -29,6 +29,8 @@ target/release/lighter -r R1.fq.gz -r R2.fq.gz -K 32 5000000 -t 4 -maxcor 1 -od 
 
 For file-based workflows in Rust, call `lighter::run(&Options)`.
 
+Reads of more than 1022 bases are rejected (LIGHTER-D002).
+
 Bases must be upper case: lower case counts as unknown, like `N`. Load trusted k-mers with the genome size and k-mer length they were saved with.
 
 ## In-memory reads
